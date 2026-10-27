@@ -8,7 +8,7 @@ WORKDIR /app
 
 # Install production dependencies first (caching layer)
 COPY package*.json ./
-RUN npm ci --omit=dev
+RUN npm install --omit=dev
 
 # Copy application files
 COPY . .
