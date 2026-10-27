@@ -88,51 +88,53 @@ function getMilestoneStatus(customer, settingsMap = {}) {
  * Claim or toggle reward for a given tier
  */
 async function claimReward(customerId, tier, notes = '', redeemedBy = 'Admin') {
-  const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
-  if (!customer) {
-    throw new Error('Customer not found');
-  }
+  return withCustomerLock(customerId, async () => {
+    const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
+    if (!customer) {
+      throw new Error('Customer not found');
+    }
 
-  const tierNum = parseInt(tier, 10);
-  if (![3, 6, 9].includes(tierNum)) {
-    throw new Error('Invalid tier. Must be 3, 6, or 9.');
-  }
+    const tierNum = parseInt(tier, 10);
+    if (![3, 6, 9].includes(tierNum)) {
+      throw new Error('Invalid tier. Must be 3, 6, or 9.');
+    }
 
-  const { cycleOrders, cycleNumber } = calculateCycle(customer.total_orders);
+    const { cycleOrders, cycleNumber } = calculateCycle(customer.total_orders);
 
-  if (cycleOrders < tierNum) {
-    throw new Error(`Customer has only ${cycleOrders} purchases in current cycle. Needs ${tierNum} to unlock this reward.`);
-  }
+    if (cycleOrders < tierNum) {
+      throw new Error(`Customer has only ${cycleOrders} purchases in current cycle. Needs ${tierNum} to unlock this reward.`);
+    }
 
-  const tierCol = `tier_${tierNum}_claimed`;
-  const isAlreadyClaimed = customer[tierCol] === 1;
+    const tierCol = `tier_${tierNum}_claimed`;
+    const isAlreadyClaimed = customer[tierCol] === 1;
 
-  if (isAlreadyClaimed) {
-    throw new Error(`Reward for Tier ${tierNum} has already been claimed for this cycle.`);
-  }
+    if (isAlreadyClaimed) {
+      throw new Error(`Reward for Tier ${tierNum} has already been claimed for this cycle.`);
+    }
 
-  // Get reward name from settings
-  const settingKey = `tier_${tierNum}_reward`;
-  const settingRow = await dbGet('SELECT value FROM settings WHERE key = ?;', [settingKey]);
-  const rewardName = settingRow ? settingRow.value : `Tier ${tierNum} Reward`;
+    // Get reward name from settings
+    const settingKey = `tier_${tierNum}_reward`;
+    const settingRow = await dbGet('SELECT value FROM settings WHERE key = ?;', [settingKey]);
+    const rewardName = settingRow ? settingRow.value : `Tier ${tierNum} Reward`;
 
-  // Update customer record
-  await dbRun(`UPDATE customers SET ${tierCol} = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
+    // Update customer record
+    await dbRun(`UPDATE customers SET ${tierCol} = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
 
-  // Insert audit record
-  await dbRun(`
-    INSERT INTO reward_redemptions (
-      customer_id, tier, cycle_number, reward_name, status, redeemed_at, redeemed_by, notes
-    ) VALUES (?, ?, ?, ?, 'Claimed', CURRENT_TIMESTAMP, ?, ?);
-  `, [customerId, tierNum, cycleNumber, rewardName, redeemedBy, notes]);
+    // Insert audit record
+    await dbRun(`
+      INSERT INTO reward_redemptions (
+        customer_id, tier, cycle_number, reward_name, status, redeemed_at, redeemed_by, notes
+      ) VALUES (?, ?, ?, ?, 'Claimed', CURRENT_TIMESTAMP, ?, ?);
+    `, [customerId, tierNum, cycleNumber, rewardName, redeemedBy, notes]);
 
-  return {
-    success: true,
-    message: `Tier ${tierNum} reward successfully claimed for ${customer.first_name || 'Customer'}!`,
-    tier: tierNum,
-    rewardName,
-    cycleNumber
-  };
+    return {
+      success: true,
+      message: `Tier ${tierNum} reward successfully claimed for ${customer.first_name || 'Customer'}!`,
+      tier: tierNum,
+      rewardName,
+      cycleNumber
+    };
+  });
 }
 
 /**
@@ -159,64 +161,91 @@ async function unclaimReward(customerId, tier) {
   return { success: true, message: `Tier ${tierNum} reward marked as unclaimed.` };
 }
 
+// In-memory FIFO promise queue per customer to prevent race conditions during high-concurrency writes
+const customerQueues = new Map();
+
+async function withCustomerLock(customerId, fn) {
+  const previousPromise = customerQueues.get(customerId) || Promise.resolve();
+  let release;
+  const currentPromise = new Promise(resolve => { release = resolve; });
+  customerQueues.set(customerId, currentPromise);
+
+  try {
+    await previousPromise;
+  } catch (_) {
+    // Continue even if previous operation failed
+  }
+
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (customerQueues.get(customerId) === currentPromise) {
+      customerQueues.delete(customerId);
+    }
+  }
+}
+
 /**
  * Add an order to a customer (supports manual purchase entry or webhook/sync)
  */
 async function addOrder(customerId, orderData = {}) {
-  const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
-  if (!customer) throw new Error('Customer not found');
+  return withCustomerLock(customerId, async () => {
+    const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
+    if (!customer) throw new Error('Customer not found');
 
-  const newTotalOrders = (customer.total_orders || 0) + 1;
-  const orderPrice = parseFloat(orderData.total_price || 0.0) || 50.0;
-  const newTotalSpent = (customer.total_spent || 0.0) + orderPrice;
+    const newTotalOrders = (customer.total_orders || 0) + 1;
+    const orderPrice = parseFloat(orderData.total_price || 0.0) || 50.0;
+    const newTotalSpent = (customer.total_spent || 0.0) + orderPrice;
 
-  // Calculate new cycle & order count
-  const { cycleNumber, cycleOrders } = calculateCycle(newTotalOrders);
-  const previousCycleNumber = customer.current_cycle_number || 1;
+    // Calculate new cycle & order count
+    const { cycleNumber, cycleOrders } = calculateCycle(newTotalOrders);
+    const previousCycleNumber = customer.current_cycle_number || 1;
 
-  // If we just rolled over to a new cycle (e.g., from cycle 1 order 9 to cycle 2 order 1)
-  let tier3 = customer.tier_3_claimed;
-  let tier6 = customer.tier_6_claimed;
-  let tier9 = customer.tier_9_claimed;
+    // If we just rolled over to a new cycle (e.g., from cycle 1 order 9 to cycle 2 order 1)
+    let tier3 = customer.tier_3_claimed;
+    let tier6 = customer.tier_6_claimed;
+    let tier9 = customer.tier_9_claimed;
 
-  if (cycleNumber > previousCycleNumber) {
-    // Reset cycle rewards for the fresh cycle
-    tier3 = 0;
-    tier6 = 0;
-    tier9 = 0;
-  }
+    if (cycleNumber > previousCycleNumber) {
+      // Reset cycle rewards for the fresh cycle
+      tier3 = 0;
+      tier6 = 0;
+      tier9 = 0;
+    }
 
-  await dbRun(`
-    UPDATE customers 
-    SET total_orders = ?,
-        total_spent = ?,
-        current_cycle_orders = ?,
-        current_cycle_number = ?,
-        tier_3_claimed = ?,
-        tier_6_claimed = ?,
-        tier_9_claimed = ?,
-        last_order_date = CURRENT_TIMESTAMP,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?;
-  `, [newTotalOrders, newTotalSpent, cycleOrders, cycleNumber, tier3, tier6, tier9, customerId]);
+    await dbRun(`
+      UPDATE customers 
+      SET total_orders = ?,
+          total_spent = ?,
+          current_cycle_orders = ?,
+          current_cycle_number = ?,
+          tier_3_claimed = ?,
+          tier_6_claimed = ?,
+          tier_9_claimed = ?,
+          last_order_date = CURRENT_TIMESTAMP,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?;
+    `, [newTotalOrders, newTotalSpent, cycleOrders, cycleNumber, tier3, tier6, tier9, customerId]);
 
-  // Insert into orders table
-  const orderName = orderData.order_name || `#${1000 + customerId * 10 + newTotalOrders}`;
-  const shopifyOrderId = orderData.shopify_order_id || `manual_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+    // Insert into orders table
+    const orderName = orderData.order_name || `#${1000 + customerId * 10 + newTotalOrders}`;
+    const shopifyOrderId = orderData.shopify_order_id || `manual_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
 
-  await dbRun(`
-    INSERT INTO orders (
-      customer_id, shopify_order_id, order_name, order_date, total_price, cycle_number, cycle_order_number
-    ) VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?);
-  `, [customerId, shopifyOrderId, orderName, orderPrice, cycleNumber, cycleOrders]);
+    await dbRun(`
+      INSERT INTO orders (
+        customer_id, shopify_order_id, order_name, order_date, total_price, cycle_number, cycle_order_number
+      ) VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?);
+    `, [customerId, shopifyOrderId, orderName, orderPrice, cycleNumber, cycleOrders]);
 
-  return {
-    success: true,
-    totalOrders: newTotalOrders,
-    cycleNumber,
-    cycleOrders,
-    isCycleReset: cycleNumber > previousCycleNumber
-  };
+    return {
+      success: true,
+      totalOrders: newTotalOrders,
+      cycleNumber,
+      cycleOrders,
+      isCycleReset: cycleNumber > previousCycleNumber
+    };
+  });
 }
 
 module.exports = {

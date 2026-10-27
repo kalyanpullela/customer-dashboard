@@ -646,15 +646,21 @@ body {
   left: 1rem;
   top: 50%;
   transform: translateY(-50%);
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   color: var(--text-muted);
   pointer-events: none;
+  z-index: 2;
 }
 
-.search-box input {
+.search-box input,
+.search-box input[type="text"],
+#filter-search {
   width: 100%;
-  padding: 0.7rem 2.5rem 0.7rem 2.6rem;
+  padding-left: 2.85rem !important;
+  padding-right: 2.5rem !important;
+  padding-top: 0.7rem;
+  padding-bottom: 0.7rem;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
@@ -844,18 +850,21 @@ body {
   text-align: right;
 }
 
-/* Pagination Bar */
+/* Pagination Bar (Shared Container below Table and Grid views) */
 .pagination-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0.9rem 1.25rem;
-  background: rgba(15, 23, 42, 0.45);
-  border-top: 1px solid var(--border-color);
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  margin-top: 1.25rem;
   font-size: 0.825rem;
   color: var(--text-secondary);
   flex-wrap: wrap;
   gap: 0.75rem;
+  box-shadow: var(--shadow-sm);
 }
 
 .pagination-actions {
@@ -890,6 +899,8 @@ body {
   display: flex;
   align-items: center;
   gap: 0.85rem;
+  min-width: 0;
+  flex: 1;
 }
 
 .cust-avatar {
@@ -904,17 +915,31 @@ body {
   font-size: 0.85rem;
   color: #c7d2fe;
   border: 1px solid rgba(255, 255, 255, 0.1);
+  flex-shrink: 0;
+}
+
+.cust-info-main {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .cust-info-main strong {
   display: block;
   font-size: 0.9rem;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cust-info-main span {
+  display: block;
   font-size: 0.78rem;
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Cycle Badge */
@@ -928,6 +953,18 @@ body {
   background: rgba(99, 102, 241, 0.15);
   color: #a5b4fc;
   border: 1px solid rgba(99, 102, 241, 0.3);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Card Header with pinned Cycle badge */
+.customer-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  min-width: 0;
 }
 
 /* Stepper Bar in Table */
@@ -1113,6 +1150,8 @@ body {
   padding: 1.5rem;
   box-shadow: var(--shadow-sm);
   transition: transform 0.2s ease, border-color 0.2s ease;
+  overflow: hidden;
+  min-width: 0;
 }
 
 .customer-card-item:hover {

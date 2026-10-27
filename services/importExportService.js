@@ -18,15 +18,22 @@ function parseFileBuffer(buffer, originalFilename = '') {
         .pipe(csv())
         .on('data', (data) => results.push(data))
         .on('end', () => resolve(results))
-        .on('error', (err) => reject(err));
+        .on('error', (err) => reject(new Error('Invalid or corrupted CSV file: ' + err.message)));
     });
   } else {
-    // Excel file (.xlsx, .xls)
-    const workbook = XLSX.read(buffer, { type: 'buffer' });
-    const sheetName = workbook.SheetNames[0];
-    const sheet = workbook.Sheets[sheetName];
-    const rows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
-    return Promise.resolve(rows);
+    try {
+      // Excel file (.xlsx, .xls)
+      const workbook = XLSX.read(buffer, { type: 'buffer' });
+      if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+        return Promise.reject(new Error('Excel workbook contains no sheets.'));
+      }
+      const sheetName = workbook.SheetNames[0];
+      const sheet = workbook.Sheets[sheetName];
+      const rows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+      return Promise.resolve(rows);
+    } catch (err) {
+      return Promise.reject(new Error('Unable to parse Excel spreadsheet. The file is corrupted or not a valid Excel format.'));
+    }
   }
 }
 
@@ -92,16 +99,67 @@ function normalizeRow(row) {
 }
 
 /**
+ * Validates whether the dataset contains customer-specific columns
+ */
+function validateCustomerColumns(sampleRow) {
+  if (!sampleRow || typeof sampleRow !== 'object') return false;
+  
+  const rawKeys = Object.keys(sampleRow);
+  if (rawKeys.length === 0) return false;
+
+  const normalizedKeys = rawKeys.map(k => k.trim().toLowerCase().replace(/[\s_-]+/g, ''));
+  
+  const hasEmail = normalizedKeys.some(k => k === 'email' || k === 'customeremail' || k === 'e-mail' || k === 'emailaddress');
+  const hasShopifyId = normalizedKeys.some(k => k === 'shopifycustomerid' || k === 'customerid' || (k.includes('id') && k.includes('customer')));
+  const hasCustomerName = normalizedKeys.some(k => k === 'firstname' || k === 'lastname' || k === 'customername' || k === 'customer' || k === 'name');
+  const hasOrderStats = normalizedKeys.some(k => k.includes('order') || k.includes('purchase') || k.includes('spent') || k.includes('spentamount'));
+  const hasPhone = normalizedKeys.some(k => k.includes('phone'));
+
+  // Must have either:
+  // 1) An email column
+  // 2) A customer ID column
+  // 3) A customer name or phone column accompanied by order, spend, or email metrics
+  return hasEmail || hasShopifyId || ((hasCustomerName || hasPhone) && hasOrderStats);
+}
+
+/**
  * Ingest customer list into SQLite DB
  */
 async function importCustomerRows(rows) {
+  if (!rows || rows.length === 0) {
+    throw new Error('The uploaded file contains no data rows or is empty.');
+  }
+
+  // Validate headers on the first non-empty row
+  const firstRow = rows.find(r => r && typeof r === 'object' && Object.keys(r).length > 0);
+  if (!firstRow || !validateCustomerColumns(firstRow)) {
+    const foundColumns = firstRow ? Object.keys(firstRow).slice(0, 6).join(', ') : 'None';
+    throw new Error(
+      `Unrelated file detected. The uploaded sheet does not contain recognized customer columns (such as Email, Customer ID, First Name, Orders). Detected columns: [${foundColumns}]. No data was imported.`
+    );
+  }
+
   let createdCount = 0;
   let updatedCount = 0;
+  let skippedCount = 0;
 
   for (const raw of rows) {
     const data = normalizeRow(raw);
+    
+    // Ignore rows that don't have an email, shopifyId, or name
     if (!data.email && !data.shopifyId && !data.firstName) {
-      continue; // Skip invalid empty rows
+      skippedCount++;
+      continue;
+    }
+
+    // Basic email format check
+    if (data.email && !data.email.includes('@')) {
+      data.email = '';
+    }
+
+    if (!data.email && !data.shopifyId && !data.firstName) {
+      skippedCount++;
+      continue;
     }
 
     const { cycleNumber, cycleOrders } = calculateCycle(data.totalOrders);
@@ -167,7 +225,11 @@ async function importCustomerRows(rows) {
     }
   }
 
-  return { createdCount, updatedCount, totalProcessed: rows.length };
+  if (createdCount === 0 && updatedCount === 0) {
+    throw new Error('No valid customer records could be identified in the uploaded file. Please verify that your sheet contains customer information with Email or Name and Order counts.');
+  }
+
+  return { createdCount, updatedCount, skippedCount, totalProcessed: rows.length };
 }
 
 /**

@@ -270,32 +270,32 @@
               </tbody>
             </table>
           </div>
-
-          <!-- Pagination Controls -->
-          <div class="pagination-bar" id="pagination-controls">
-            <div class="pagination-info">
-              Showing <span id="page-start">1</span>-<span id="page-end">8</span> of <span id="page-total">8</span> customers
-            </div>
-            <div class="pagination-actions">
-              <button id="btn-prev-page" class="btn btn-secondary btn-sm" disabled>&larr; Previous</button>
-              <span class="page-current-indicator">Page <span id="current-page-num">1</span> of <span id="total-pages-num">1</span></span>
-              <button id="btn-next-page" class="btn btn-secondary btn-sm" disabled>Next &rarr;</button>
-            </div>
-            <div class="pagination-size">
-              <label for="page-size-select">Per page:</label>
-              <select id="page-size-select">
-                <option value="25">25</option>
-                <option value="50" selected>50</option>
-                <option value="100">100</option>
-                <option value="all">All</option>
-              </select>
-            </div>
-          </div>
         </div>
 
         <!-- Card Grid View (Alternative) -->
         <div id="grid-view-wrapper" class="card-grid" style="display:none;">
           <!-- Dynamically Rendered Cards -->
+        </div>
+
+        <!-- Pagination Controls (Shared across Table and Grid View) -->
+        <div class="pagination-bar" id="pagination-controls">
+          <div class="pagination-info">
+            Showing <span id="page-start">1</span>-<span id="page-end">50</span> of <span id="page-total">0</span> customers
+          </div>
+          <div class="pagination-actions">
+            <button id="btn-prev-page" class="btn btn-secondary btn-sm" disabled>&larr; Previous</button>
+            <span class="page-current-indicator">Page <span id="current-page-num">1</span> of <span id="total-pages-num">1</span></span>
+            <button id="btn-next-page" class="btn btn-secondary btn-sm" disabled>Next &rarr;</button>
+          </div>
+          <div class="pagination-size">
+            <label for="page-size-select">Per page:</label>
+            <select id="page-size-select">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+              <option value="all">All</option>
+            </select>
+          </div>
         </div>
       </section>
 

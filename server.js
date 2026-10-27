@@ -498,12 +498,28 @@ app.post('/api/customers', requireRole(['admin', 'staff']), async (req, res) => 
 app.post('/api/import/file', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
-      return res.status(400).json({ error: 'No file uploaded' });
+      return res.status(400).json({ error: 'No file uploaded. Please select an Excel (.xlsx, .xls) or CSV (.csv) file.' });
     }
 
-    const rows = await parseFileBuffer(req.file.buffer, req.file.originalname);
+    const ext = path.extname(req.file.originalname || '').toLowerCase();
+    const validExtensions = ['.xlsx', '.xls', '.csv'];
+    if (!validExtensions.includes(ext)) {
+      return res.status(400).json({
+        error: `Unsupported file format "${ext || 'unknown'}". Please upload a valid Excel spreadsheet (.xlsx, .xls) or CSV (.csv) file.`
+      });
+    }
+
+    let rows;
+    try {
+      rows = await parseFileBuffer(req.file.buffer, req.file.originalname);
+    } catch (parseErr) {
+      return res.status(400).json({
+        error: `Unable to read spreadsheet: ${parseErr.message}`
+      });
+    }
+
     if (!rows || rows.length === 0) {
-      return res.status(400).json({ error: 'The uploaded file contains no data rows.' });
+      return res.status(400).json({ error: 'The uploaded file contains no data rows or is empty.' });
     }
 
     const result = await importCustomerRows(rows);
@@ -513,8 +529,8 @@ app.post('/api/import/file', upload.single('file'), async (req, res) => {
       ...result
     });
   } catch (err) {
-    console.error('File import error:', err);
-    res.status(500).json({ error: err.message });
+    console.error('File import error:', err.message);
+    res.status(400).json({ error: err.message });
   }
 });
 

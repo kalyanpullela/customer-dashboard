@@ -709,12 +709,12 @@ function renderGridView() {
 
     return `
       <div class="customer-card-item">
-        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem;">
+        <div class="customer-card-header">
           <div class="cust-cell">
             <div class="cust-avatar">${initials}</div>
             <div class="cust-info-main">
-              <strong>${c.first_name || ''} ${c.last_name || ''}</strong>
-              <span>${c.email || ''}</span>
+              <strong title="${(c.first_name || '')} ${(c.last_name || '')}">${c.first_name || ''} ${c.last_name || ''}</strong>
+              <span title="${c.email || ''}">${c.email || 'No email'}</span>
             </div>
           </div>
           <span class="cycle-badge">Cycle #${cycleNum}</span>
