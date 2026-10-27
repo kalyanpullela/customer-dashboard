@@ -38,18 +38,22 @@ function parseFileBuffer(buffer, originalFilename = '') {
 }
 
 /**
- * Standardize column keys to handle various Shopify & Google Sheets export variations
+ * Standardize column keys to handle various Shopify, Google Sheets, & Dashboard export variations
  */
 function normalizeRow(row) {
   const normalized = {};
   for (const [key, val] of Object.entries(row)) {
-    const cleanKey = key.trim().toLowerCase().replace(/[\s_-]+/g, '');
+    if (val === undefined || val === null) continue;
+    // Strip spaces, underscores, hyphens, parentheses, hashes, and dollar signs
+    const cleanKey = key.trim().toLowerCase().replace(/[\s_\-()#$]+/g, '');
     normalized[cleanKey] = val;
   }
 
   const email = (
     normalized['email'] ||
     normalized['customeremail'] ||
+    normalized['emailaddress'] ||
+    normalized['emailid'] ||
     normalized['e-mail'] ||
     ''
   ).toString().trim().toLowerCase();
@@ -57,34 +61,61 @@ function normalizeRow(row) {
   let firstName = normalized['firstname'] || normalized['first'] || '';
   let lastName = normalized['lastname'] || normalized['last'] || '';
   
-  if (!firstName && normalized['customer'] || normalized['name'] || normalized['customername']) {
-    const fullName = (normalized['customer'] || normalized['name'] || normalized['customername']).toString().trim();
+  if (!firstName && (normalized['customer'] || normalized['name'] || normalized['customername'] || normalized['fullname'])) {
+    const fullName = (normalized['customer'] || normalized['name'] || normalized['customername'] || normalized['fullname']).toString().trim();
     const parts = fullName.split(' ');
     firstName = parts[0] || '';
     lastName = parts.slice(1).join(' ') || '';
   }
 
-  const phone = (normalized['phone'] || normalized['phone-number'] || normalized['phonenumber'] || '').toString().trim();
+  const phone = (normalized['phone'] || normalized['phonenumber'] || normalized['cellphone'] || normalized['mobile'] || '').toString().trim();
   
-  const rawOrders = (
+  // Find orders from multiple potential column headers (including "Lifetime Purchases" from our dashboard export)
+  let rawOrders = (
+    normalized['lifetimepurchases'] ||
+    normalized['lifetimeorders'] ||
     normalized['totalorders'] ||
     normalized['orderscount'] ||
     normalized['orders'] ||
     normalized['purchases'] ||
     normalized['numberofpurchases'] ||
-    '0'
+    normalized['ordercount'] ||
+    normalized['purchasecount']
   );
+
+  // If not found directly, inspect keys for order/purchase metrics
+  if (rawOrders === undefined) {
+    for (const [k, v] of Object.entries(normalized)) {
+      if ((k.includes('purchase') || k.includes('order')) && !k.includes('date') && !k.includes('id') && !k.includes('cycle') && !k.includes('price')) {
+        rawOrders = v;
+        break;
+      }
+    }
+  }
   const totalOrders = parseInt(rawOrders, 10) || 0;
 
-  const rawSpent = (
+  // Find total spend (including "Total Spend ($)" from our dashboard export)
+  let rawSpent = (
     normalized['totalspent'] ||
+    normalized['totalspend'] ||
     normalized['spent'] ||
     normalized['totalamount'] ||
-    '0'
+    normalized['lifetimeamount'] ||
+    normalized['spend'] ||
+    normalized['amount']
   );
-  const totalSpent = parseFloat(rawSpent.toString().replace(/[^0-9.-]+/g, '')) || 0.0;
 
-  const shopifyId = (normalized['shopifycustomerid'] || normalized['customerid'] || normalized['id'] || '').toString();
+  if (rawSpent === undefined) {
+    for (const [k, v] of Object.entries(normalized)) {
+      if ((k.includes('spent') || k.includes('spend') || k.includes('amount') || k.includes('price')) && !k.includes('date') && !k.includes('id')) {
+        rawSpent = v;
+        break;
+      }
+    }
+  }
+  const totalSpent = parseFloat((rawSpent || 0).toString().replace(/[^0-9.-]+/g, '')) || 0.0;
+
+  const shopifyId = (normalized['shopifycustomerid'] || normalized['customerid'] || normalized['shopifyid'] || normalized['id'] || '').toString();
 
   return {
     shopifyId,
@@ -107,13 +138,13 @@ function validateCustomerColumns(sampleRow) {
   const rawKeys = Object.keys(sampleRow);
   if (rawKeys.length === 0) return false;
 
-  const normalizedKeys = rawKeys.map(k => k.trim().toLowerCase().replace(/[\s_-]+/g, ''));
+  const normalizedKeys = rawKeys.map(k => k.trim().toLowerCase().replace(/[\s_\-()#$]+/g, ''));
   
-  const hasEmail = normalizedKeys.some(k => k === 'email' || k === 'customeremail' || k === 'e-mail' || k === 'emailaddress');
-  const hasShopifyId = normalizedKeys.some(k => k === 'shopifycustomerid' || k === 'customerid' || (k.includes('id') && k.includes('customer')));
+  const hasEmail = normalizedKeys.some(k => k.includes('email') || k === 'e-mail');
+  const hasShopifyId = normalizedKeys.some(k => k.includes('customerid') || k.includes('shopifyid') || (k.includes('id') && k.includes('customer')));
   const hasCustomerName = normalizedKeys.some(k => k === 'firstname' || k === 'lastname' || k === 'customername' || k === 'customer' || k === 'name');
-  const hasOrderStats = normalizedKeys.some(k => k.includes('order') || k.includes('purchase') || k.includes('spent') || k.includes('spentamount'));
-  const hasPhone = normalizedKeys.some(k => k.includes('phone'));
+  const hasOrderStats = normalizedKeys.some(k => k.includes('order') || k.includes('purchase') || k.includes('spend') || k.includes('spent') || k.includes('amount'));
+  const hasPhone = normalizedKeys.some(k => k.includes('phone') || k.includes('mobile'));
 
   // Must have either:
   // 1) An email column
@@ -319,10 +350,30 @@ async function syncFromShopify(customDomain = null, customToken = null) {
 /**
  * Generate formatted Excel Workbook buffer for all customer loyalty data
  */
-async function generateExcelExport() {
-  const customers = await dbAll(`
-    SELECT * FROM customers ORDER BY total_orders DESC, id ASC;
-  `);
+async function generateExcelExport(filters = {}) {
+  let sql = 'SELECT * FROM customers WHERE 1=1';
+  const params = [];
+
+  if (filters.search && filters.search.trim()) {
+    const q = `%${filters.search.trim().toLowerCase()}%`;
+    sql += ' AND (LOWER(first_name) LIKE ? OR LOWER(last_name) LIKE ? OR LOWER(email) LIKE ? OR phone LIKE ?)';
+    params.push(q, q, q, q);
+  }
+
+  if (filters.tier && filters.tier !== 'all') {
+    const t = parseInt(filters.tier, 10);
+    if (t === 3) sql += ' AND current_cycle_orders >= 3 AND current_cycle_orders < 6';
+    else if (t === 6) sql += ' AND current_cycle_orders >= 6 AND current_cycle_orders < 9';
+    else if (t === 9) sql += ' AND current_cycle_orders >= 9';
+  }
+
+  if (filters.cycle && filters.cycle !== 'all') {
+    sql += ' AND current_cycle_number = ?';
+    params.push(parseInt(filters.cycle, 10));
+  }
+
+  sql += ' ORDER BY total_orders DESC, id ASC;';
+  const customers = await dbAll(sql, params);
 
   const orders = await dbAll(`
     SELECT o.*, c.first_name, c.last_name, c.email 
@@ -340,25 +391,25 @@ async function generateExcelExport() {
 
   // Transform customers sheet
   const customerRows = customers.map(c => {
-    const ordersInCycle = c.current_cycle_orders;
-    const tier3Status = ordersInCycle < 3 ? 'Locked' : (c.tier_3_claimed ? 'Claimed' : 'Ready to Claim');
-    const tier6Status = ordersInCycle < 6 ? 'Locked' : (c.tier_6_claimed ? 'Claimed' : 'Ready to Claim');
-    const tier9Status = ordersInCycle < 9 ? 'Locked' : (c.tier_9_claimed ? 'Claimed' : 'Ready to Claim (Cycle Max)');
+    const { cycleNumber, cycleOrders } = calculateCycle(c.total_orders);
+    const tier3Status = cycleOrders < 3 ? 'Locked' : (c.tier_3_claimed ? 'Claimed' : 'Ready to Claim');
+    const tier6Status = cycleOrders < 6 ? 'Locked' : (c.tier_6_claimed ? 'Claimed' : 'Ready to Claim');
+    const tier9Status = cycleOrders < 9 ? 'Locked' : (c.tier_9_claimed ? 'Claimed' : 'Ready to Claim (Cycle Max)');
 
     return {
       'Customer ID': c.id,
-      'First Name': c.first_name,
-      'Last Name': c.last_name,
-      'Email': c.email,
+      'First Name': c.first_name || '',
+      'Last Name': c.last_name || '',
+      'Email': c.email || '',
       'Phone': c.phone || '',
       'Lifetime Purchases': c.total_orders,
-      'Total Spend ($)': c.total_spent ? `$${c.total_spent.toFixed(2)}` : '$0.00',
-      'Current Cycle #': c.current_cycle_number,
-      'Cycle Purchases (0-9)': `${c.current_cycle_orders} / 9`,
+      'Total Spend ($)': c.total_spent ? `$${Number(c.total_spent).toFixed(2)}` : '$0.00',
+      'Current Cycle #': cycleNumber,
+      'Cycle Purchases (0-9)': `${cycleOrders} / 9`,
       'Tier 1 (3 Orders) Reward': tier3Status,
       'Tier 2 (6 Orders) Reward': tier6Status,
       'Tier 3 (9 Orders) Reward': tier9Status,
-      'Cycle Reset Status': ordersInCycle === 9 ? 'Cycle 9 Completed (Ready for Reset)' : 'In Progress',
+      'Cycle Reset Status': cycleOrders === 9 ? 'Cycle 9 Completed (Ready for Reset)' : 'In Progress',
       'Last Order Date': c.last_order_date || 'N/A',
       'Notes': c.notes || ''
     };
@@ -372,7 +423,7 @@ async function generateExcelExport() {
     'Customer Name': `${o.first_name || ''} ${o.last_name || ''}`.trim(),
     'Customer Email': o.email,
     'Order Date': o.order_date,
-    'Amount ($)': o.total_price ? `$${o.total_price.toFixed(2)}` : '$0.00',
+    'Amount ($)': o.total_price ? `$${Number(o.total_price).toFixed(2)}` : '$0.00',
     'Cycle Number': o.cycle_number,
     'Order Number in Cycle (1-9)': o.cycle_order_number
   }));
@@ -397,6 +448,35 @@ async function generateExcelExport() {
   const wsOrders = XLSX.utils.json_to_sheet(orderRows);
   const wsRedemptions = XLSX.utils.json_to_sheet(redemptionRows);
 
+  // Set generous column widths so data is never truncated in Microsoft Excel
+  wsCustomers['!cols'] = [
+    { wch: 14 }, // Customer ID
+    { wch: 16 }, // First Name
+    { wch: 16 }, // Last Name
+    { wch: 34 }, // Email
+    { wch: 20 }, // Phone
+    { wch: 18 }, // Lifetime Purchases
+    { wch: 16 }, // Total Spend ($)
+    { wch: 16 }, // Current Cycle #
+    { wch: 22 }, // Cycle Purchases (0-9)
+    { wch: 26 }, // Tier 1 Reward
+    { wch: 26 }, // Tier 2 Reward
+    { wch: 28 }, // Tier 3 Reward
+    { wch: 34 }, // Cycle Reset Status
+    { wch: 22 }, // Last Order Date
+    { wch: 36 }  // Notes
+  ];
+
+  wsOrders['!cols'] = [
+    { wch: 12 }, { wch: 28 }, { wch: 20 }, { wch: 22 },
+    { wch: 32 }, { wch: 22 }, { wch: 14 }, { wch: 14 }, { wch: 26 }
+  ];
+
+  wsRedemptions['!cols'] = [
+    { wch: 14 }, { wch: 22 }, { wch: 32 }, { wch: 26 },
+    { wch: 14 }, { wch: 40 }, { wch: 14 }, { wch: 22 }, { wch: 22 }, { wch: 30 }
+  ];
+
   XLSX.utils.book_append_sheet(wb, wsCustomers, 'Loyalty Customers');
   XLSX.utils.book_append_sheet(wb, wsOrders, 'Orders History');
   XLSX.utils.book_append_sheet(wb, wsRedemptions, 'Reward Redemptions');
@@ -407,10 +487,30 @@ async function generateExcelExport() {
 /**
  * Generate CSV text for customers
  */
-async function generateCsvExport() {
-  const customers = await dbAll(`
-    SELECT * FROM customers ORDER BY total_orders DESC, id ASC;
-  `);
+async function generateCsvExport(filters = {}) {
+  let sql = 'SELECT * FROM customers WHERE 1=1';
+  const params = [];
+
+  if (filters.search && filters.search.trim()) {
+    const q = `%${filters.search.trim().toLowerCase()}%`;
+    sql += ' AND (LOWER(first_name) LIKE ? OR LOWER(last_name) LIKE ? OR LOWER(email) LIKE ? OR phone LIKE ?)';
+    params.push(q, q, q, q);
+  }
+
+  if (filters.tier && filters.tier !== 'all') {
+    const t = parseInt(filters.tier, 10);
+    if (t === 3) sql += ' AND current_cycle_orders >= 3 AND current_cycle_orders < 6';
+    else if (t === 6) sql += ' AND current_cycle_orders >= 6 AND current_cycle_orders < 9';
+    else if (t === 9) sql += ' AND current_cycle_orders >= 9';
+  }
+
+  if (filters.cycle && filters.cycle !== 'all') {
+    sql += ' AND current_cycle_number = ?';
+    params.push(parseInt(filters.cycle, 10));
+  }
+
+  sql += ' ORDER BY total_orders DESC, id ASC;';
+  const customers = await dbAll(sql, params);
 
   const headers = [
     'Customer ID', 'First Name', 'Last Name', 'Email', 'Phone',
@@ -421,10 +521,10 @@ async function generateCsvExport() {
   const lines = [headers.join(',')];
 
   for (const c of customers) {
-    const ordersInCycle = c.current_cycle_orders;
-    const tier3Status = ordersInCycle < 3 ? 'Locked' : (c.tier_3_claimed ? 'Claimed' : 'Ready to Claim');
-    const tier6Status = ordersInCycle < 6 ? 'Locked' : (c.tier_6_claimed ? 'Claimed' : 'Ready to Claim');
-    const tier9Status = ordersInCycle < 9 ? 'Locked' : (c.tier_9_claimed ? 'Claimed' : 'Ready to Claim (Cycle Max)');
+    const { cycleNumber, cycleOrders } = calculateCycle(c.total_orders);
+    const tier3Status = cycleOrders < 3 ? 'Locked' : (c.tier_3_claimed ? 'Claimed' : 'Ready to Claim');
+    const tier6Status = cycleOrders < 6 ? 'Locked' : (c.tier_6_claimed ? 'Claimed' : 'Ready to Claim');
+    const tier9Status = cycleOrders < 9 ? 'Locked' : (c.tier_9_claimed ? 'Claimed' : 'Ready to Claim (Cycle Max)');
 
     const row = [
       c.id,
@@ -434,12 +534,12 @@ async function generateCsvExport() {
       `"${(c.phone || '').replace(/"/g, '""')}"`,
       c.total_orders,
       c.total_spent || 0,
-      c.current_cycle_number,
-      c.current_cycle_orders,
+      cycleNumber,
+      cycleOrders,
       `"${tier3Status}"`,
       `"${tier6Status}"`,
       `"${tier9Status}"`,
-      `"${c.last_order_date || ''}"`,
+      `"${c.last_order_date || 'N/A'}"`,
       `"${(c.notes || '').replace(/"/g, '""')}"`
     ];
     lines.push(row.join(','));

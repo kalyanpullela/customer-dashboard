@@ -489,6 +489,18 @@ async function loadCustomers() {
       elements.btnNextPage.disabled = state.pagination.page >= state.pagination.totalPages;
     }
 
+    // Update Export dropdown links with current filter parameters
+    const expParams = new URLSearchParams();
+    if (state.filters.search) expParams.set('search', state.filters.search);
+    if (state.filters.tier !== 'all') expParams.set('tier', state.filters.tier);
+    if (state.filters.cycle !== 'all') expParams.set('cycle', state.filters.cycle);
+    const expQuery = expParams.toString() ? `?${expParams.toString()}` : '';
+
+    const excelLink = document.getElementById('export-excel-link');
+    const csvLink = document.getElementById('export-csv-link');
+    if (excelLink) excelLink.href = `/api/export/excel${expQuery}`;
+    if (csvLink) csvLink.href = `/api/export/csv${expQuery}`;
+
     renderCustomers();
   } catch (err) {
     console.error('Error loading customers:', err);

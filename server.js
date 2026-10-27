@@ -564,10 +564,10 @@ app.post('/api/sync/shopify', async (req, res) => {
   }
 });
 
-// Export to Excel
+// Export to Excel (supports optional ?search=...&tier=...&cycle=... or full export)
 app.get('/api/export/excel', async (req, res) => {
   try {
-    const buffer = await generateExcelExport();
+    const buffer = await generateExcelExport(req.query);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="customer_loyalty_dashboard.xlsx"');
     res.send(buffer);
@@ -576,10 +576,10 @@ app.get('/api/export/excel', async (req, res) => {
   }
 });
 
-// Export to CSV
+// Export to CSV (supports optional ?search=...&tier=...&cycle=... or full export)
 app.get('/api/export/csv', async (req, res) => {
   try {
-    const csvContent = await generateCsvExport();
+    const csvContent = await generateCsvExport(req.query);
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', 'attachment; filename="customer_loyalty_export.csv"');
     res.send(csvContent);
