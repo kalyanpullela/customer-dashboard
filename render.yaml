@@ -1,0 +1,28 @@
+# Render.com Blueprint (Infrastructure-as-Code)
+# Connect your GitHub repository to Render to automatically deploy this service.
+
+services:
+  - type: web
+    name: shopify-customer-loyalty
+    runtime: node
+    plan: starter # Starter plan or above required for persistent disks
+    region: oregon # or ohio, frankfurt, singapore
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /data/customer_loyalty.db
+      - key: PORT
+        value: 3000
+      - key: STAFF_PASSWORD
+        sync: false # Set securely in Render dashboard
+      - key: SHOPIFY_STORE_URL
+        sync: false
+      - key: SHOPIFY_ACCESS_TOKEN
+        sync: false
+    disk:
+      name: loyalty-db-disk
+      mountPath: /data
+      sizeGB: 1

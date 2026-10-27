@@ -1,0 +1,34 @@
+{
+  "name": "customer-dashboard",
+  "version": "1.0.0",
+  "description": "customer dashboard",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node test.js",
+    "scale-test": "node scale_test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kalyanpullela/customer-dashboard.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/kalyanpullela/customer-dashboard/issues"
+  },
+  "homepage": "https://github.com/kalyanpullela/customer-dashboard#readme",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "csv-parser": "^3.2.1",
+    "dotenv": "^18.0.9",
+    "express": "^5.3.0",
+    "multer": "^2.5.0",
+    "node-cron": "^4.6.0",
+    "sqlite3": "^6.0.1",
+    "xlsx": "^0.18.5"
+  }
+}
