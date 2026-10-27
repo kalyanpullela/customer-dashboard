@@ -568,10 +568,23 @@ app.post('/api/sync/shopify', async (req, res) => {
 app.get('/api/export/excel', async (req, res) => {
   try {
     const buffer = await generateExcelExport(req.query);
+    
+    // Also save a fresh copy directly to the project folder for local file access
+    const isUnfiltered = !req.query.search && (!req.query.tier || req.query.tier === 'all') && (!req.query.cycle || req.query.cycle === 'all');
+    if (isUnfiltered) {
+      try {
+        fs.writeFileSync(path.join(__dirname, 'customer_loyalty_dashboard.xlsx'), buffer);
+      } catch (fsErr) {
+        console.warn('Notice: Could not write local export copy:', fsErr.message);
+      }
+    }
+
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="customer_loyalty_dashboard.xlsx"');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(buffer);
   } catch (err) {
+    console.error('Excel export error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -580,10 +593,23 @@ app.get('/api/export/excel', async (req, res) => {
 app.get('/api/export/csv', async (req, res) => {
   try {
     const csvContent = await generateCsvExport(req.query);
-    res.setHeader('Content-Type', 'text/csv');
+
+    // Also save a fresh copy directly to the project folder for local file access
+    const isUnfiltered = !req.query.search && (!req.query.tier || req.query.tier === 'all') && (!req.query.cycle || req.query.cycle === 'all');
+    if (isUnfiltered) {
+      try {
+        fs.writeFileSync(path.join(__dirname, 'customer_loyalty_export.csv'), csvContent, 'utf8');
+      } catch (fsErr) {
+        console.warn('Notice: Could not write local CSV export copy:', fsErr.message);
+      }
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="customer_loyalty_export.csv"');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(csvContent);
   } catch (err) {
+    console.error('CSV export error:', err);
     res.status(500).json({ error: err.message });
   }
 });

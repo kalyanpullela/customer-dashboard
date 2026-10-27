@@ -413,17 +413,24 @@ body {
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  padding: 0.6rem 0.85rem;
+  width: 100%;
+  padding: 0.65rem 0.85rem;
   color: var(--text-primary);
   text-decoration: none;
   font-size: 0.85rem;
   font-weight: 500;
   border-radius: var(--radius-sm);
-  transition: background 0.15s ease;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .dropdown-item:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(99, 102, 241, 0.12);
+  color: #fff;
 }
 
 /* ==========================================================================
@@ -1707,7 +1714,7 @@ input:focus, textarea:focus, select:focus {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  z-index: 2000;
+  z-index: 99999 !important;
   pointer-events: none;
 }
 
@@ -1716,15 +1723,17 @@ input:focus, textarea:focus, select:focus {
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  padding: 0.85rem 1.25rem;
+  padding: 0.95rem 1.35rem;
   background: #1e293b;
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: var(--radius-md);
   color: var(--text-primary);
-  font-size: 0.875rem;
-  box-shadow: var(--shadow-lg);
+  font-size: 0.9rem;
+  font-weight: 500;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.6);
   animation: slideInToast 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-  min-width: 280px;
+  min-width: 300px;
+  max-width: 450px;
 }
 
 @keyframes slideInToast {

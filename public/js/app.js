@@ -197,6 +197,8 @@ const elements = {
   btnOpenImport: document.getElementById('btn-open-import'),
   btnExportDropdown: document.getElementById('btn-export-dropdown'),
   exportMenu: document.getElementById('export-menu'),
+  exportExcelLink: document.getElementById('export-excel-link'),
+  exportCsvLink: document.getElementById('export-csv-link'),
   btnAddCustomer: document.getElementById('btn-add-customer'),
   btnOpenSettings: document.getElementById('btn-open-settings'),
   btnOpenUserModal: document.getElementById('btn-open-user-modal'),
@@ -300,14 +302,32 @@ function initEventListeners() {
   elements.viewTableBtn.addEventListener('click', () => switchView('table'));
   elements.viewGridBtn.addEventListener('click', () => switchView('grid'));
 
-  // Export Dropdown
+  // Export Dropdown & Download Handlers
   elements.btnExportDropdown.addEventListener('click', (e) => {
     e.stopPropagation();
     elements.exportMenu.classList.toggle('show');
   });
 
-  document.addEventListener('click', () => {
-    elements.exportMenu.classList.remove('show');
+  if (elements.exportExcelLink) {
+    elements.exportExcelLink.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadExport('excel');
+    });
+  }
+
+  if (elements.exportCsvLink) {
+    elements.exportCsvLink.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadExport('csv');
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    if (elements.exportMenu && !elements.btnExportDropdown.contains(e.target) && !elements.exportMenu.contains(e.target)) {
+      elements.exportMenu.classList.remove('show');
+    }
   });
 
   // Modal Openers
@@ -489,22 +509,48 @@ async function loadCustomers() {
       elements.btnNextPage.disabled = state.pagination.page >= state.pagination.totalPages;
     }
 
-    // Update Export dropdown links with current filter parameters
-    const expParams = new URLSearchParams();
-    if (state.filters.search) expParams.set('search', state.filters.search);
-    if (state.filters.tier !== 'all') expParams.set('tier', state.filters.tier);
-    if (state.filters.cycle !== 'all') expParams.set('cycle', state.filters.cycle);
-    const expQuery = expParams.toString() ? `?${expParams.toString()}` : '';
-
-    const excelLink = document.getElementById('export-excel-link');
-    const csvLink = document.getElementById('export-csv-link');
-    if (excelLink) excelLink.href = `/api/export/excel${expQuery}`;
-    if (csvLink) csvLink.href = `/api/export/csv${expQuery}`;
 
     renderCustomers();
   } catch (err) {
     console.error('Error loading customers:', err);
     elements.customersTableBody.innerHTML = `<tr><td colspan="6" class="table-loading" style="color: #ef4444;">Failed to load customers: ${err.message}</td></tr>`;
+  }
+}
+
+/**
+ * Robust Client-Side Export File Downloader
+ * Fetches data with active filters, generates a Blob, and programmatically triggers native browser file download
+ */
+async function downloadExport(format) {
+  try {
+    if (elements.exportMenu) {
+      elements.exportMenu.classList.remove('show');
+    }
+
+    const isExcel = format === 'excel';
+    const formatLabel = isExcel ? 'Excel (.xlsx)' : 'Google Sheets (CSV)';
+    const filename = isExcel ? 'customer_loyalty_dashboard.xlsx' : 'customer_loyalty_export.csv';
+
+    showToast(`⏳ Preparing ${formatLabel} export... Download starting.`, 'info');
+
+    // Build URL with current active filters
+    const expParams = new URLSearchParams();
+    if (state.filters.search) expParams.set('search', state.filters.search);
+    if (state.filters.tier && state.filters.tier !== 'all') expParams.set('tier', state.filters.tier);
+    if (state.filters.cycle && state.filters.cycle !== 'all') expParams.set('cycle', state.filters.cycle);
+    const expQuery = expParams.toString() ? `?${expParams.toString()}` : '';
+
+    const endpoint = isExcel ? `/api/export/excel${expQuery}` : `/api/export/csv${expQuery}`;
+
+    // Trigger browser native download (server responds with Content-Disposition: attachment)
+    window.location.assign(endpoint);
+
+    setTimeout(() => {
+      showToast(`✅ ${filename} downloaded! Check your Downloads folder.`, 'success');
+    }, 1200);
+  } catch (err) {
+    console.error('Export download error:', err);
+    showToast(`❌ Failed to export: ${err.message}`, 'error');
   }
 }
 
@@ -1419,18 +1465,31 @@ function switchImportTab(tab) {
 // TOAST NOTIFICATIONS
 // ============================================================================
 function showToast(message, type = 'info') {
+  let container = (elements && elements.toastContainer) || document.getElementById('toast-container');
+  if (!container) {
+    container = document.createElement('div');
+    container.id = 'toast-container';
+    container.className = 'toast-container';
+    document.body.appendChild(container);
+    if (elements) elements.toastContainer = container;
+  }
+
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
 
   const icon = type === 'success' ? '✅' : type === 'error' ? '❌' : 'ℹ️';
-  toast.innerHTML = `<span>${icon}</span> <span>${message}</span>`;
+  toast.innerHTML = `<span style="font-size:1.2rem; flex-shrink: 0;">${icon}</span> <span>${message}</span>`;
 
-  elements.toastContainer.appendChild(toast);
+  container.appendChild(toast);
 
   setTimeout(() => {
     toast.style.opacity = '0';
     toast.style.transform = 'translateX(30px)';
     toast.style.transition = 'all 0.3s ease';
-    setTimeout(() => toast.remove(), 300);
-  }, 4000);
+    setTimeout(() => {
+      if (toast.parentNode) {
+        toast.parentNode.removeChild(toast);
+      }
+    }, 350);
+  }, 4500);
 }

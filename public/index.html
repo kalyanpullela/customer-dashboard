@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
   
   <!-- CSS Stylesheet -->
-  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/styles.css?v=2.2">
 </head>
 <body class="dark-theme">
   <!-- Main Application Wrapper -->
@@ -59,10 +59,10 @@
             <span class="dropdown-arrow">▾</span>
           </button>
           <div id="export-menu" class="dropdown-menu">
-            <a href="/api/export/excel" id="export-excel-link" class="dropdown-item">
+            <a href="/api/export/excel" id="export-excel-link" class="dropdown-item" download="customer_loyalty_dashboard.xlsx">
               <span class="dropdown-icon">📊</span> Export to Excel (.xlsx)
             </a>
-            <a href="/api/export/csv" id="export-csv-link" class="dropdown-item">
+            <a href="/api/export/csv" id="export-csv-link" class="dropdown-item" download="customer_loyalty_export.csv">
               <span class="dropdown-icon">📄</span> Export to Google Sheets (CSV)
             </a>
           </div>
@@ -715,6 +715,6 @@
   </div>
 
   <!-- Application Logic -->
-  <script src="js/app.js"></script>
+  <script src="js/app.js?v=2.2"></script>
 </body>
 </html>
