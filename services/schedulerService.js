@@ -126,9 +126,21 @@ async function getSchedulerStatus() {
   };
 }
 
+/**
+ * Stop active scheduler task and release interval timers
+ */
+function stopScheduler() {
+  if (scheduledTask) {
+    scheduledTask.stop();
+    scheduledTask = null;
+    console.log('[Scheduler] ⏹️ Scheduler task stopped.');
+  }
+}
+
 module.exports = {
   initScheduler,
   runDailySync,
   updateSchedule,
-  getSchedulerStatus
+  getSchedulerStatus,
+  stopScheduler
 };

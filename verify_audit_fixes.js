@@ -424,6 +424,71 @@ async function runTests() {
     const adminMe = await request('/api/auth/me', { headers: { Authorization: `Bearer ${adminToken}` } });
     assert(adminMe.body.user.role === 'admin' && adminMe.body.permissions.canTriggerSync === true, 'Admin role has canTriggerSync=true');
 
+    // 16. Settings API Batch Atomicity & Order-Independence
+    console.log('\n--- Suite 16: Settings API Batch Atomicity & Order-Independence ---');
+    const initialRewardRow = await dbGet("SELECT value FROM settings WHERE key = 'tier_3_reward';");
+    const originalRewardVal = initialRewardRow ? initialRewardRow.value : '';
+
+    // Test Case A: Valid key followed by invalid cron
+    const mixedBatchA = await request('/api/settings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` }
+    }, {
+      tier_3_reward: 'TEMPORARY_MUTATED_REWARD_A',
+      auto_sync_cron: 'not_a_valid_cron_syntax'
+    });
+    assert(mixedBatchA.status === 400, 'POST /api/settings with invalid cron returns 400 Bad Request');
+    const afterBatchARow = await dbGet("SELECT value FROM settings WHERE key = 'tier_3_reward';");
+    assert(
+      afterBatchARow.value === originalRewardVal,
+      'Atomic rollback verified: tier_3_reward was not persisted when later key failed validation'
+    );
+
+    // Test Case B: Invalid cron followed by valid key (reversed order control)
+    const mixedBatchB = await request('/api/settings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` }
+    }, {
+      auto_sync_cron: 'not_a_valid_cron_syntax',
+      tier_3_reward: 'TEMPORARY_MUTATED_REWARD_B'
+    });
+    assert(mixedBatchB.status === 400, 'POST /api/settings with reversed-order invalid cron returns 400 Bad Request');
+    const afterBatchBRow = await dbGet("SELECT value FROM settings WHERE key = 'tier_3_reward';");
+    assert(
+      afterBatchBRow.value === originalRewardVal,
+      'Order independence verified: tier_3_reward was not persisted when earlier key failed validation'
+    );
+
+    // Test Case C: Valid key followed by unrecognized key
+    const mixedBatchC = await request('/api/settings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` }
+    }, {
+      tier_3_reward: 'TEMPORARY_MUTATED_REWARD_C',
+      unrecognized_injected_key: 'exploit_value'
+    });
+    assert(mixedBatchC.status === 400, 'POST /api/settings with unrecognized key returns 400 Bad Request');
+    const afterBatchCRow = await dbGet("SELECT value FROM settings WHERE key = 'tier_3_reward';");
+    assert(
+      afterBatchCRow.value === originalRewardVal,
+      'Key allowlist atomicity verified: valid key in batch with unrecognized key is not persisted'
+    );
+
+    // Test Case D: Fully valid batch succeeds and commits
+    const validBatch = await request('/api/settings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` }
+    }, {
+      tier_3_reward: 'Tier 1 (3 Orders): 15% Off Next Purchase (Verified)',
+      auto_sync_cron: '0 0 * * *'
+    });
+    assert(validBatch.status === 200, 'Valid settings batch updates successfully');
+    const validRow = await dbGet("SELECT value FROM settings WHERE key = 'tier_3_reward';");
+    assert(validRow.value.includes('(Verified)'), 'Valid settings persisted accurately to database');
+
+    // Reset back to original
+    await dbRun("UPDATE settings SET value = ? WHERE key = 'tier_3_reward';", [originalRewardVal]);
+
     console.log('\n===============================================================');
     console.log(`VERIFICATION SUMMARY: ${passed} PASSED, ${failed} FAILED`);
     console.log('===============================================================');

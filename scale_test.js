@@ -2,7 +2,7 @@ const assert = require('assert');
 const { initDatabase, dbRun, dbGet, dbAll, DB_PATH } = require('./database');
 const { calculateCycle, getMilestoneStatus, claimReward, addOrder } = require('./services/milestoneService');
 const { generateExcelExport, generateCsvExport } = require('./services/importExportService');
-const { runDailySync, getSchedulerStatus, updateSchedule } = require('./services/schedulerService');
+const { runDailySync, getSchedulerStatus, updateSchedule, stopScheduler } = require('./services/schedulerService');
 
 async function runScaleAndStressTests() {
   console.log('===============================================================');
@@ -190,9 +190,13 @@ async function runScaleAndStressTests() {
   console.log('\n===============================================================');
   console.log('🎉 ALL SCALE & STRESS TESTS PASSED WITH 100% SUCCESS! 🚀');
   console.log('===============================================================\n');
+
+  stopScheduler();
 }
 
-runScaleAndStressTests().catch(err => {
+runScaleAndStressTests().then(() => {
+  process.exit(0);
+}).catch(err => {
   console.error('❌ Scale and stress testing failed:', err);
   process.exit(1);
 });

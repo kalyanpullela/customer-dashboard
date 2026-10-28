@@ -897,6 +897,7 @@ app.post('/api/settings', requireRole(['admin']), async (req, res) => {
       return res.status(400).json({ error: 'Settings payload must be an object of key-value pairs.' });
     }
 
+    // Phase 1: Pre-validate all keys and values upfront before modifying anything
     for (const [key, val] of Object.entries(updates)) {
       if (!ALLOWED_SETTING_KEYS.has(key)) {
         return res.status(400).json({ error: `Unrecognized settings key "${key}".` });
@@ -911,14 +912,19 @@ app.post('/api/settings', requireRole(['admin']), async (req, res) => {
           return res.status(400).json({ error: `Invalid cron expression "${cronStr}".` });
         }
       }
-
-      // If token is updated with masked placeholder, do not overwrite existing real token
-      if (key === 'shopify_access_token' && String(val).includes('••••')) {
-        continue;
-      }
-
-      await dbRun('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);', [key, String(val)]);
     }
+
+    // Phase 2: Atomic transactional write
+    await withTransaction(async () => {
+      for (const [key, val] of Object.entries(updates)) {
+        // If token is updated with masked placeholder, do not overwrite existing real token
+        if (key === 'shopify_access_token' && String(val).includes('••••')) {
+          continue;
+        }
+
+        await dbRun('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);', [key, String(val)]);
+      }
+    });
 
     res.json({ success: true, message: 'Settings saved successfully' });
   } catch (err) {
