@@ -305,7 +305,7 @@
 
     <!-- Customer Detail & Reward Redemption Drawer Modal -->
     <div id="modal-customer-detail" class="modal-backdrop" style="display:none;">
-      <div class="modal-card modal-large">
+      <div class="modal-card modal-large" role="dialog" aria-modal="true" aria-labelledby="modal-cust-name">
         <div class="modal-header">
           <div class="customer-modal-title">
             <h2 id="modal-cust-name">Customer Details</h2>
@@ -405,7 +405,7 @@
 
     <!-- Claim Reward Modal -->
     <div id="modal-claim-reward" class="modal-backdrop" style="display:none;">
-      <div class="modal-card modal-sm">
+      <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="claim-modal-title">
         <div class="modal-header">
           <h2 id="claim-modal-title">Fulfill & Claim Reward</h2>
           <button class="modal-close" id="btn-close-claim-modal">&times;</button>
@@ -442,7 +442,7 @@
 
     <!-- Import & Sync Modal (Excel, CSV, Google Sheets, Shopify) -->
     <div id="modal-import" class="modal-backdrop" style="display:none;">
-      <div class="modal-card">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="Import and Sync Customer Data">
         <div class="modal-header">
           <h2>Import & Sync Customer Data</h2>
           <button class="modal-close" id="btn-close-import-modal">&times;</button>
@@ -507,7 +507,7 @@
 
     <!-- Settings Modal -->
     <div id="modal-settings" class="modal-backdrop" style="display:none;">
-      <div class="modal-card">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="Dashboard Settings">
         <div class="modal-header">
           <h2>Dashboard Settings & Rewards Configuration</h2>
           <button class="modal-close" id="btn-close-settings-modal">&times;</button>
@@ -597,7 +597,7 @@
 
     <!-- Add Customer Modal -->
     <div id="modal-add-customer" class="modal-backdrop" style="display:none;">
-      <div class="modal-card">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="Create Customer">
         <div class="modal-header">
           <h2>Create New Customer</h2>
           <button class="modal-close" id="btn-close-add-modal">&times;</button>
@@ -652,16 +652,16 @@
 
     <!-- Staff Account & Role Switcher Modal (RBAC) -->
     <div id="modal-staff-auth" class="modal-backdrop" style="display:none;">
-      <div class="modal-card modal-sm">
+      <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-label="Staff Access and Role Control">
         <div class="modal-header">
           <h2>Staff Access & Role Control</h2>
           <button class="modal-close" id="btn-close-staff-modal">&times;</button>
         </div>
         <div class="modal-body">
-          <p class="panel-desc" style="margin-bottom:1rem; font-size:0.8rem; color:var(--text-secondary);">Select a pre-configured team role or sign in with your staff credentials:</p>
+          <p class="panel-desc" style="margin-bottom:1rem; font-size:0.8rem; color:var(--text-secondary);">Select a team role profile or enter staff credentials:</p>
           
           <div class="quick-role-cards">
-            <div class="role-card active" data-username="admin" data-password="admin123">
+            <div class="role-card active" data-username="admin">
               <div class="role-card-header">
                 <span class="role-icon">👑</span>
                 <strong>Store Administrator</strong>
@@ -670,7 +670,7 @@
               <p class="role-desc">Full access: customer actions, claims, Shopify sync, settings, and scale tools.</p>
             </div>
 
-            <div class="role-card" data-username="staff" data-password="staff123">
+            <div class="role-card" data-username="staff">
               <div class="role-card-header">
                 <span class="role-icon">🛡️</span>
                 <strong>Fulfillment Team</strong>
@@ -679,7 +679,7 @@
               <p class="role-desc">Can fulfill & claim perks, record customer purchases, and add customers. Settings locked.</p>
             </div>
 
-            <div class="role-card" data-username="support" data-password="view123">
+            <div class="role-card" data-username="support">
               <div class="role-card-header">
                 <span class="role-icon">👁️</span>
                 <strong>Support Specialist</strong>
@@ -698,11 +698,14 @@
             </div>
             <div class="form-group">
               <label for="login-password">Staff Password</label>
-              <input type="password" id="login-password" value="admin123" required>
+              <input type="password" id="login-password" placeholder="Enter password" required>
             </div>
-            <div class="modal-form-actions">
-              <button type="button" class="btn btn-secondary" id="btn-cancel-staff-auth">Cancel</button>
-              <button type="submit" class="btn btn-primary" id="btn-submit-staff-login">Switch to this Role</button>
+            <div class="modal-form-actions" style="display:flex; justify-content:space-between; align-items:center;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-signout-staff" style="color:#ef4444;">Sign Out</button>
+              <div style="display:flex; gap:0.5rem;">
+                <button type="button" class="btn btn-secondary" id="btn-cancel-staff-auth">Cancel</button>
+                <button type="submit" class="btn btn-primary" id="btn-submit-staff-login">Log In</button>
+              </div>
             </div>
           </form>
         </div>

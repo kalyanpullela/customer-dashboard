@@ -1,11 +1,28 @@
 const express = require('express');
-const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
+const crypto = require('crypto');
+const cron = require('node-cron');
 
-const { initDatabase, dbAll, dbGet, dbRun, DB_PATH } = require('./database');
-const { getMilestoneStatus, claimReward, unclaimReward, addOrder, calculateCycle } = require('./services/milestoneService');
+const {
+  initDatabase,
+  dbAll,
+  dbGet,
+  dbRun,
+  DB_PATH,
+  hashPassword,
+  verifyPassword
+} = require('./database');
+
+const {
+  getMilestoneStatus,
+  claimReward,
+  unclaimReward,
+  addOrder,
+  calculateCycle
+} = require('./services/milestoneService');
+
 const {
   parseFileBuffer,
   importCustomerRows,
@@ -14,6 +31,7 @@ const {
   generateExcelExport,
   generateCsvExport
 } = require('./services/importExportService');
+
 const {
   initScheduler,
   runDailySync,
@@ -24,49 +42,94 @@ const {
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Setup multer for memory storage file uploads
+// Setup multer for memory storage file uploads (25MB max)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 } // 25MB max
+  limits: { fileSize: 25 * 1024 * 1024 }
 });
 
-app.use(cors());
+// -----------------------------------------------------------------------------
+// SECURITY & MIDDLEWARE
+// -----------------------------------------------------------------------------
+
+// Restrict CORS to authorized origins (same-origin, localhost, or ALLOWED_ORIGINS)
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
+  : null;
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (!origin) {
+    return next(); // Same-origin or non-browser client
+  }
+
+  const host = req.headers.host || '';
+  const isLocal = origin.includes('localhost') || origin.includes('127.0.0.1');
+  const isSameHost = host && origin.includes(host);
+  const isAllowed = isSameHost || isLocal || (allowedOrigins && allowedOrigins.includes(origin));
+
+  if (isAllowed) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-staff-token');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
+// JSON and URL-encoded body parsers
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Optional Staff-Only Authentication Protection
-// If STAFF_PASSWORD environment variable is set, enforce authentication
-app.use((req, res, next) => {
+// Optional Perimeter Gate (STAFF_PASSWORD)
+// Allows access via HTTP Basic Auth OR active staff session token
+app.use(async (req, res, next) => {
   const staffPassword = process.env.STAFF_PASSWORD;
   if (!staffPassword) {
-    return next(); // Open access if no password configured (default for local dev)
-  }
-
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Basic ')) {
-    res.setHeader('WWW-Authenticate', 'Basic realm="Staff Loyalty Dashboard (Staff Only)"');
-    return res.status(401).send('Access denied. Staff credentials required.');
-  }
-
-  const credentials = Buffer.from(authHeader.split(' ')[1], 'base64').toString('utf8');
-  const [user, pass] = credentials.split(':');
-
-  if (pass === staffPassword) {
     return next();
   }
 
+  // 1. Check if the request carries a valid staff Bearer / x-staff-token
+  const authHeader = req.headers.authorization;
+  let token = null;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.split(' ')[1];
+  } else if (req.headers['x-staff-token']) {
+    token = req.headers['x-staff-token'];
+  }
+
+  if (token) {
+    try {
+      const session = await dbGet('SELECT * FROM staff_sessions WHERE token = ?;', [token]);
+      if (session) {
+        return next();
+      }
+    } catch (_) {}
+  }
+
+  // 2. Check HTTP Basic Auth credentials
+  if (authHeader && authHeader.startsWith('Basic ')) {
+    try {
+      const credentials = Buffer.from(authHeader.split(' ')[1], 'base64').toString('utf8');
+      const [, pass] = credentials.split(':');
+      if (pass === staffPassword) {
+        return next();
+      }
+    } catch (_) {}
+  }
+
   res.setHeader('WWW-Authenticate', 'Basic realm="Staff Loyalty Dashboard (Staff Only)"');
-  return res.status(401).send('Invalid staff password.');
+  return res.status(401).send('Access denied. Staff credentials required.');
 });
 
-const crypto = require('crypto');
-
-function hashPassword(pwd) {
-  return crypto.createHash('sha256').update(pwd).digest('hex');
-}
-
-// Session & Role identification middleware
+// Session & Role Identification Middleware
+// Populates req.user ONLY when a valid token is provided; defaults to null
 app.use(async (req, res, next) => {
+  req.user = null;
   try {
     const authHeader = req.headers.authorization;
     let token = null;
@@ -80,6 +143,12 @@ app.use(async (req, res, next) => {
     if (token) {
       const session = await dbGet('SELECT * FROM staff_sessions WHERE token = ?;', [token]);
       if (session) {
+        // Check session expiration
+        if (session.expires_at && new Date(session.expires_at).getTime() < Date.now()) {
+          await dbRun('DELETE FROM staff_sessions WHERE token = ?;', [token]).catch(() => {});
+          return next();
+        }
+
         const user = await dbGet('SELECT id, username, name, role FROM staff_users WHERE id = ?;', [session.user_id]);
         if (user) {
           req.user = user;
@@ -87,12 +156,8 @@ app.use(async (req, res, next) => {
         }
       }
     }
-
-    // Default fallback user (Store Administrator)
-    req.user = { id: 1, username: 'admin', name: 'Store Administrator', role: 'admin' };
     next();
-  } catch (err) {
-    req.user = { id: 1, username: 'admin', name: 'Store Administrator', role: 'admin' };
+  } catch (_) {
     next();
   }
 });
@@ -100,14 +165,57 @@ app.use(async (req, res, next) => {
 // Role Guard Middleware
 function requireRole(allowedRoles = []) {
   return (req, res, next) => {
-    const userRole = req.user ? req.user.role : 'viewer';
-    if (!allowedRoles.includes(userRole)) {
+    if (!req.user) {
+      return res.status(401).json({
+        error: 'Authentication required. Please log in or provide a valid staff token.'
+      });
+    }
+    if (!allowedRoles.includes(req.user.role)) {
       return res.status(403).json({
-        error: `Permission denied. Role '${userRole}' is not authorized. Allowed roles: ${allowedRoles.join(', ')}`
+        error: `Permission denied. Role '${req.user.role}' is not authorized. Allowed roles: ${allowedRoles.join(', ')}`
       });
     }
     next();
   };
+}
+
+// Brute-force Login Protection (Rate Limiting)
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_LOGIN_ATTEMPTS = 5;
+
+function checkLoginRateLimit(req, res, next) {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const username = (req.body && req.body.username ? String(req.body.username).trim().toLowerCase() : '');
+  const key = `${ip}:${username}`;
+  const now = Date.now();
+
+  const record = loginAttempts.get(key);
+  if (record) {
+    if (now - record.firstAttempt > LOGIN_WINDOW_MS) {
+      loginAttempts.delete(key);
+    } else if (record.count >= MAX_LOGIN_ATTEMPTS) {
+      const retryAfterSec = Math.ceil((LOGIN_WINDOW_MS - (now - record.firstAttempt)) / 1000);
+      res.setHeader('Retry-After', retryAfterSec);
+      return res.status(429).json({
+        error: `Too many failed login attempts. Please try again in ${Math.ceil(retryAfterSec / 60)} minutes.`
+      });
+    }
+  }
+  next();
+}
+
+function recordLoginFailure(ip, username) {
+  const key = `${ip}:${(username || '').trim().toLowerCase()}`;
+  const now = Date.now();
+  const record = loginAttempts.get(key) || { count: 0, firstAttempt: now };
+  record.count++;
+  loginAttempts.set(key, record);
+}
+
+function clearLoginFailure(ip, username) {
+  const key = `${ip}:${(username || '').trim().toLowerCase()}`;
+  loginAttempts.delete(key);
 }
 
 // Serve static frontend files
@@ -121,6 +229,11 @@ async function getSettingsMap() {
     map[r.key] = r.value;
   }
   return map;
+}
+
+// Helper: escape SQL LIKE wildcards (% and _)
+function escapeLike(str) {
+  return str.replace(/([%_\\])/g, '\\$1');
 }
 
 // -----------------------------------------------------------------------------
@@ -146,7 +259,6 @@ app.get('/api/stats', async (req, res) => {
       totalLifetimeOrders += (c.total_orders || 0);
       totalSpend += (c.total_spent || 0.0);
 
-      // Completed cycles
       if (c.total_orders >= 9) {
         totalCyclesCompleted += Math.floor(c.total_orders / 9);
       }
@@ -154,9 +266,10 @@ app.get('/api/stats', async (req, res) => {
       const status = getMilestoneStatus(c, settings);
       totalPendingRewards += status.pendingRewardsCount;
 
+      // Cumulative tier milestones: customers at or above 3/9, 6/9, and 9/9
+      if (c.current_cycle_orders >= 3) atTier3Count++;
+      if (c.current_cycle_orders >= 6) atTier6Count++;
       if (c.current_cycle_orders >= 9) atTier9Count++;
-      else if (c.current_cycle_orders >= 6) atTier6Count++;
-      else if (c.current_cycle_orders >= 3) atTier3Count++;
     });
 
     res.json({
@@ -171,7 +284,6 @@ app.get('/api/stats', async (req, res) => {
       dbPath: DB_PATH
     });
   } catch (err) {
-    console.error('Error fetching stats:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -201,7 +313,7 @@ app.get('/api/database-info', async (req, res) => {
   }
 });
 
-// Customers List with Search & Filtering
+// Customers List with Search, Filter, Sort & Pagination
 app.get('/api/customers', async (req, res) => {
   try {
     const { search, tier, reward_status, cycle, sort } = req.query;
@@ -210,10 +322,22 @@ app.get('/api/customers', async (req, res) => {
     let sql = 'SELECT * FROM customers WHERE 1=1';
     const params = [];
 
-    if (search && search.trim()) {
-      const q = `%${search.trim().toLowerCase()}%`;
-      sql += ' AND (LOWER(first_name) LIKE ? OR LOWER(last_name) LIKE ? OR LOWER(email) LIKE ? OR phone LIKE ?)';
-      params.push(q, q, q, q);
+    // Search matches full name, first name, last name, email, and phone digits
+    if (search && typeof search === 'string' && search.trim()) {
+      const rawSearch = search.trim();
+      const escaped = `%${escapeLike(rawSearch.toLowerCase())}%`;
+      const digitsOnly = rawSearch.replace(/\D/g, '');
+      const phonePattern = digitsOnly.length >= 3 ? `%${digitsOnly}%` : escaped;
+
+      sql += ` AND (
+        LOWER(first_name) LIKE ? ESCAPE '\\' OR 
+        LOWER(last_name) LIKE ? ESCAPE '\\' OR 
+        LOWER(first_name || ' ' || last_name) LIKE ? ESCAPE '\\' OR 
+        LOWER(email) LIKE ? ESCAPE '\\' OR 
+        phone LIKE ? ESCAPE '\\' OR 
+        REPLACE(REPLACE(REPLACE(REPLACE(phone, '-', ''), ' ', ''), '(', ''), ')', '') LIKE ? ESCAPE '\\'
+      )`;
+      params.push(escaped, escaped, escaped, escaped, escaped, phonePattern);
     }
 
     if (tier && tier !== 'all') {
@@ -224,8 +348,13 @@ app.get('/api/customers', async (req, res) => {
     }
 
     if (cycle && cycle !== 'all') {
-      sql += ' AND current_cycle_number = ?';
-      params.push(parseInt(cycle, 10));
+      const cNum = parseInt(cycle, 10);
+      if (cycle === '3+' || cNum >= 3) {
+        sql += ' AND current_cycle_number >= 3';
+      } else if (!isNaN(cNum)) {
+        sql += ' AND current_cycle_number = ?';
+        params.push(cNum);
+      }
     }
 
     // Sorting
@@ -250,7 +379,7 @@ app.get('/api/customers', async (req, res) => {
 
     let customers = await dbAll(sql, params);
 
-    // Enrich customers with milestone status
+    // Enrich customers with milestone calculations
     let enriched = customers.map(c => {
       const milestone = getMilestoneStatus(c, settings);
       return {
@@ -259,7 +388,7 @@ app.get('/api/customers', async (req, res) => {
       };
     });
 
-    // Reward status filter (post-enrichment)
+    // Reward status filter
     if (reward_status && reward_status !== 'all') {
       if (reward_status === 'pending') {
         enriched = enriched.filter(c => c.milestone.pendingRewardsCount > 0);
@@ -276,12 +405,18 @@ app.get('/api/customers', async (req, res) => {
     }
 
     const total = enriched.length;
-    const page = parseInt(req.query.page, 10) || 1;
+    let page = parseInt(req.query.page, 10);
+    if (isNaN(page) || page < 1) page = 1;
+
     const limitParam = req.query.limit;
     const isAll = limitParam === 'all';
-    const limit = isAll ? total : (parseInt(limitParam, 10) || 50);
-    const totalPages = isAll || total === 0 ? 1 : Math.ceil(total / limit);
+    let limit = 50;
+    if (!isAll) {
+      const parsedLimit = parseInt(limitParam, 10);
+      limit = (isNaN(parsedLimit) || parsedLimit < 1) ? 50 : Math.min(parsedLimit, 250);
+    }
 
+    const totalPages = isAll || total === 0 ? 1 : Math.ceil(total / limit);
     const startIndex = isAll ? 0 : (page - 1) * limit;
     const pagedCustomers = isAll ? enriched : enriched.slice(startIndex, startIndex + limit);
 
@@ -293,7 +428,6 @@ app.get('/api/customers', async (req, res) => {
       customers: pagedCustomers
     });
   } catch (err) {
-    console.error('Error fetching customers:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -324,34 +458,46 @@ app.get('/api/customers/:id', async (req, res) => {
   }
 });
 
-// Auth Endpoints (RBAC)
-app.post('/api/auth/login', async (req, res) => {
+// -----------------------------------------------------------------------------
+// AUTH & STAFF RBAC ENDPOINTS
+// -----------------------------------------------------------------------------
+
+app.post('/api/auth/login', checkLoginRateLimit, async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const { username, password } = req.body || {};
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password required' });
     }
 
-    const hashed = hashPassword(password);
+    const cleanUsername = String(username).trim();
+    const cleanPassword = String(password);
+
     const user = await dbGet(
-      'SELECT id, username, name, role FROM staff_users WHERE LOWER(username) = LOWER(?) AND password_hash = ?;',
-      [username.trim(), hashed]
+      'SELECT id, username, name, role, password_hash FROM staff_users WHERE LOWER(username) = LOWER(?);',
+      [cleanUsername]
     );
 
-    if (!user) {
+    if (!user || !verifyPassword(cleanPassword, user.password_hash)) {
+      recordLoginFailure(ip, cleanUsername);
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
+    clearLoginFailure(ip, cleanUsername);
+
     const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
     await dbRun(
-      'INSERT INTO staff_sessions (token, user_id, username, role) VALUES (?, ?, ?, ?);',
-      [token, user.id, user.username, user.role]
+      'INSERT INTO staff_sessions (token, user_id, username, role, expires_at) VALUES (?, ?, ?, ?, ?);',
+      [token, user.id, user.username, user.role, expiresAt]
     );
 
+    const safeUser = { id: user.id, username: user.username, name: user.name, role: user.role };
     res.json({
       success: true,
       token,
-      user
+      user: safeUser
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -359,7 +505,21 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 app.get('/api/auth/me', async (req, res) => {
-  const role = req.user ? req.user.role : 'viewer';
+  if (!req.user) {
+    return res.json({
+      user: null,
+      permissions: {
+        canClaimRewards: false,
+        canAddPurchases: false,
+        canCreateCustomers: false,
+        canManageSettings: false,
+        canTriggerSync: false,
+        canImportExport: false
+      }
+    });
+  }
+
+  const role = req.user.role;
   res.json({
     user: req.user,
     permissions: {
@@ -386,7 +546,7 @@ app.post('/api/auth/logout', async (req, res) => {
   }
 });
 
-// Staff Management (Admin only)
+// Staff User Management (Admin only)
 app.get('/api/staff-users', requireRole(['admin']), async (req, res) => {
   try {
     const users = await dbAll('SELECT id, username, name, role, created_at FROM staff_users ORDER BY id ASC;');
@@ -398,29 +558,47 @@ app.get('/api/staff-users', requireRole(['admin']), async (req, res) => {
 
 app.post('/api/staff-users', requireRole(['admin']), async (req, res) => {
   try {
-    const { username, name, role, password } = req.body;
+    const { username, name, role, password } = req.body || {};
     if (!username || !role || !password) {
       return res.status(400).json({ error: 'Username, role, and password required' });
     }
-    const hashed = hashPassword(password);
+
+    const cleanUsername = String(username).trim().toLowerCase();
+    const cleanRole = String(role).trim().toLowerCase();
+    if (!['admin', 'staff', 'viewer'].includes(cleanRole)) {
+      return res.status(400).json({ error: 'Invalid role. Must be admin, staff, or viewer.' });
+    }
+
+    const hashed = hashPassword(String(password));
+
     await dbRun(`
       INSERT INTO staff_users (username, name, role, password_hash)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(username) DO UPDATE SET name = excluded.name, role = excluded.role, password_hash = excluded.password_hash;
-    `, [username.trim().toLowerCase(), name || username, role, hashed]);
+    `, [cleanUsername, name || username, cleanRole, hashed]);
 
-    res.json({ success: true, message: `Staff user '${username}' saved with role '${role}'` });
+    // Invalidate existing sessions for security on password/role update
+    const userRow = await dbGet('SELECT id FROM staff_users WHERE username = ?;', [cleanUsername]);
+    if (userRow) {
+      await dbRun('DELETE FROM staff_sessions WHERE user_id = ?;', [userRow.id]);
+    }
+
+    res.json({ success: true, message: `Staff user '${cleanUsername}' saved with role '${cleanRole}'` });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// Claim Reward for Tier (3, 6, 9) - Restricted to Admin & Staff
+// -----------------------------------------------------------------------------
+// MUTATING CUSTOMER OPERATIONS (RBAC PROTECTED)
+// -----------------------------------------------------------------------------
+
+// Claim Reward - Restricted to Admin & Staff
 app.post('/api/customers/:id/claim', requireRole(['admin', 'staff']), async (req, res) => {
   try {
     const customerId = req.params.id;
-    const { tier, notes } = req.body;
-    const redeemedBy = req.user ? `${req.user.name} (${req.user.role})` : (req.body.redeemedBy || 'Staff');
+    const { tier, notes } = req.body || {};
+    const redeemedBy = req.user ? `${req.user.name} (${req.user.role})` : 'Staff';
     const result = await claimReward(customerId, tier, notes, redeemedBy);
     res.json(result);
   } catch (err) {
@@ -432,7 +610,7 @@ app.post('/api/customers/:id/claim', requireRole(['admin', 'staff']), async (req
 app.post('/api/customers/:id/unclaim', requireRole(['admin', 'staff']), async (req, res) => {
   try {
     const customerId = req.params.id;
-    const { tier } = req.body;
+    const { tier } = req.body || {};
     const result = await unclaimReward(customerId, tier);
     res.json(result);
   } catch (err) {
@@ -440,13 +618,13 @@ app.post('/api/customers/:id/unclaim', requireRole(['admin', 'staff']), async (r
   }
 });
 
-// Add Purchase to Customer (Simulates Shopify new order / manual entry) - Restricted to Admin & Staff
+// Add Purchase - Restricted to Admin & Staff
 app.post('/api/customers/:id/add-purchase', requireRole(['admin', 'staff']), async (req, res) => {
   try {
     const customerId = req.params.id;
-    const { total_price, order_name, shopify_order_id } = req.body;
+    const { total_price, order_name, shopify_order_id } = req.body || {};
     const result = await addOrder(customerId, {
-      total_price: parseFloat(total_price) || 50.0,
+      total_price,
       order_name,
       shopify_order_id
     });
@@ -456,18 +634,37 @@ app.post('/api/customers/:id/add-purchase', requireRole(['admin', 'staff']), asy
   }
 });
 
-// Manual Add / Create Customer - Restricted to Admin & Staff
+// Manual Create Customer - Restricted to Admin & Staff
 app.post('/api/customers', requireRole(['admin', 'staff']), async (req, res) => {
   try {
-    const { first_name, last_name, email, phone, total_orders, total_spent, notes } = req.body;
+    const { first_name, last_name, email, phone, total_orders, total_spent, notes } = req.body || {};
 
     if (!email && !first_name) {
       return res.status(400).json({ error: 'First name or email is required' });
     }
 
-    const orders = parseInt(total_orders, 10) || 0;
-    const spent = parseFloat(total_spent) || 0.0;
-    const { cycleNumber, cycleOrders } = calculateCycle(orders);
+    const cleanEmail = email ? String(email).trim().toLowerCase() : null;
+    if (cleanEmail) {
+      const existing = await dbGet('SELECT id FROM customers WHERE LOWER(email) = ?;', [cleanEmail]);
+      if (existing) {
+        return res.status(400).json({ error: 'A customer with this email address already exists.' });
+      }
+    }
+
+    const orders = parseInt(total_orders, 10);
+    const spent = parseFloat(total_spent);
+    if (!isNaN(orders) && orders < 0) {
+      return res.status(400).json({ error: 'Initial order count cannot be negative.' });
+    }
+    if (!isNaN(spent) && spent < 0) {
+      return res.status(400).json({ error: 'Initial total spend cannot be negative.' });
+    }
+
+    const finalOrders = isNaN(orders) || orders < 0 ? 0 : orders;
+    const finalSpent = isNaN(spent) || spent < 0 ? 0.0 : spent;
+    const { cycleNumber, cycleOrders } = calculateCycle(finalOrders);
+
+    const fallbackEmail = `customer_${Date.now()}_${crypto.randomUUID()}@example.com`;
 
     const result = await dbRun(`
       INSERT INTO customers (
@@ -479,10 +676,10 @@ app.post('/api/customers', requireRole(['admin', 'staff']), async (req, res) => 
       `manual_${Date.now()}`,
       first_name || '',
       last_name || '',
-      email || `customer_${Date.now()}@example.com`,
+      cleanEmail || fallbackEmail,
       phone || '',
-      orders,
-      spent,
+      finalOrders,
+      finalSpent,
       cycleOrders,
       cycleNumber,
       notes || ''
@@ -494,8 +691,8 @@ app.post('/api/customers', requireRole(['admin', 'staff']), async (req, res) => 
   }
 });
 
-// File Upload Import (Excel .xlsx/.xls or CSV)
-app.post('/api/import/file', upload.single('file'), async (req, res) => {
+// File Upload Import - Restricted to Admin & Staff
+app.post('/api/import/file', requireRole(['admin', 'staff']), upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded. Please select an Excel (.xlsx, .xls) or CSV (.csv) file.' });
@@ -529,15 +726,14 @@ app.post('/api/import/file', upload.single('file'), async (req, res) => {
       ...result
     });
   } catch (err) {
-    console.error('File import error:', err.message);
     res.status(400).json({ error: err.message });
   }
 });
 
-// Google Sheets Sync
-app.post('/api/import/google-sheets', async (req, res) => {
+// Google Sheets Sync - Restricted to Admin (SSRF Guarded)
+app.post('/api/import/google-sheets', requireRole(['admin']), async (req, res) => {
   try {
-    const { sheetUrl } = req.body;
+    const { sheetUrl } = req.body || {};
     const result = await syncFromGoogleSheets(sheetUrl);
     res.json({
       success: true,
@@ -549,10 +745,10 @@ app.post('/api/import/google-sheets', async (req, res) => {
   }
 });
 
-// Shopify Direct Sync
-app.post('/api/sync/shopify', async (req, res) => {
+// Shopify Direct Sync - Restricted to Admin
+app.post('/api/sync/shopify', requireRole(['admin']), async (req, res) => {
   try {
-    const { storeUrl, accessToken } = req.body;
+    const { storeUrl, accessToken } = req.body || {};
     const result = await syncFromShopify(storeUrl, accessToken);
     res.json({
       success: true,
@@ -564,19 +760,20 @@ app.post('/api/sync/shopify', async (req, res) => {
   }
 });
 
-// Export to Excel (supports optional ?search=...&tier=...&cycle=... or full export)
+// -----------------------------------------------------------------------------
+// EXPORTS
+// -----------------------------------------------------------------------------
+
+// Export to Excel
 app.get('/api/export/excel', async (req, res) => {
   try {
     const buffer = await generateExcelExport(req.query);
-    
-    // Also save a fresh copy directly to the project folder for local file access
+
     const isUnfiltered = !req.query.search && (!req.query.tier || req.query.tier === 'all') && (!req.query.cycle || req.query.cycle === 'all');
     if (isUnfiltered) {
       try {
         fs.writeFileSync(path.join(__dirname, 'customer_loyalty_dashboard.xlsx'), buffer);
-      } catch (fsErr) {
-        console.warn('Notice: Could not write local export copy:', fsErr.message);
-      }
+      } catch (_) {}
     }
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -584,24 +781,20 @@ app.get('/api/export/excel', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(buffer);
   } catch (err) {
-    console.error('Excel export error:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// Export to CSV (supports optional ?search=...&tier=...&cycle=... or full export)
+// Export to CSV
 app.get('/api/export/csv', async (req, res) => {
   try {
     const csvContent = await generateCsvExport(req.query);
 
-    // Also save a fresh copy directly to the project folder for local file access
     const isUnfiltered = !req.query.search && (!req.query.tier || req.query.tier === 'all') && (!req.query.cycle || req.query.cycle === 'all');
     if (isUnfiltered) {
       try {
         fs.writeFileSync(path.join(__dirname, 'customer_loyalty_export.csv'), csvContent, 'utf8');
-      } catch (fsErr) {
-        console.warn('Notice: Could not write local CSV export copy:', fsErr.message);
-      }
+      } catch (_) {}
     }
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -609,27 +802,79 @@ app.get('/api/export/csv', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(csvContent);
   } catch (err) {
-    console.error('CSV export error:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// Settings Read/Write
+// -----------------------------------------------------------------------------
+// SETTINGS & SCHEDULER
+// -----------------------------------------------------------------------------
+
+// Settings Read: Sensitive secrets are masked and omitted for non-admins
 app.get('/api/settings', async (req, res) => {
   try {
     const map = await getSettingsMap();
-    res.json(map);
+    const masked = { ...map };
+
+    const hasShopifyToken = Boolean(masked.shopify_access_token && masked.shopify_access_token.trim());
+    masked.shopify_access_token_set = hasShopifyToken;
+
+    if (req.user && req.user.role === 'admin') {
+      // For Admin: mask token value rather than serving verbatim secret
+      if (hasShopifyToken) {
+        masked.shopify_access_token = '••••••••••••••••';
+      }
+    } else {
+      // Non-admins / unauthenticated viewers cannot see API secrets or configuration URLs
+      delete masked.shopify_access_token;
+      delete masked.shopify_store_url;
+      delete masked.google_sheets_url;
+    }
+
+    res.json(masked);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
+// Settings Write: Restricted to Admin with key allowlist and cron validation
+const ALLOWED_SETTING_KEYS = new Set([
+  'tier_3_reward', 'tier_6_reward', 'tier_9_reward',
+  'shopify_store_url', 'shopify_access_token', 'google_sheets_url',
+  'auto_sync_enabled', 'auto_sync_cron', 'auto_sync_time', 'auto_sync_status',
+  'last_sync_time', 'rbac_enabled'
+]);
+
 app.post('/api/settings', requireRole(['admin']), async (req, res) => {
   try {
-    const updates = req.body;
-    for (const [key, val] of Object.entries(updates)) {
-      await dbRun('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);', [key, val]);
+    const updates = req.body || {};
+    if (typeof updates !== 'object' || Array.isArray(updates)) {
+      return res.status(400).json({ error: 'Settings payload must be an object of key-value pairs.' });
     }
+
+    for (const [key, val] of Object.entries(updates)) {
+      if (!ALLOWED_SETTING_KEYS.has(key)) {
+        return res.status(400).json({ error: `Unrecognized settings key "${key}".` });
+      }
+      if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') {
+        return res.status(400).json({ error: `Settings value for "${key}" must be a string.` });
+      }
+
+      if (key === 'auto_sync_cron') {
+        const cronStr = String(val).trim();
+        if (!cron.validate(cronStr)) {
+          return res.status(400).json({ error: `Invalid cron expression "${cronStr}".` });
+        }
+      }
+
+      // If token is updated with masked placeholder, do not overwrite existing real token
+      if (key === 'shopify_access_token' && String(val).includes('••••')) {
+        continue;
+      }
+
+      await dbRun('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);', [key, String(val)]);
+    }
+
     res.json({ success: true, message: 'Settings saved successfully' });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -649,80 +894,90 @@ app.get('/api/sync/status', async (req, res) => {
 app.post('/api/sync/auto-trigger', requireRole(['admin']), async (req, res) => {
   try {
     const result = await runDailySync(true);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(502).json({ error: err.message });
   }
 });
 
 app.post('/api/sync/schedule', requireRole(['admin']), async (req, res) => {
   try {
-    const { cronExpression, isEnabled } = req.body;
-    await updateSchedule(cronExpression, isEnabled);
+    const cronVal = req.body?.cronExpression || req.body?.cron;
+    const isEnabled = req.body?.isEnabled;
+    if (cronVal && !cron.validate(String(cronVal).trim())) {
+      return res.status(400).json({ error: `Invalid cron expression "${cronVal}".` });
+    }
+    await updateSchedule(cronVal, isEnabled);
     res.json({ success: true, message: 'Daily sync schedule updated successfully' });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// Scale Testing Endpoint: Generate bulk realistic customers for stress testing
+// Scale Testing Endpoint: Mutex-protected bulk generator
+let isScaleTestRunning = false;
+
 app.post('/api/scale-test/generate', requireRole(['admin']), async (req, res) => {
+  if (isScaleTestRunning) {
+    return res.status(409).json({ error: 'A scale test generation is already in progress. Please wait for it to complete.' });
+  }
+
+  isScaleTestRunning = true;
   try {
     const count = Math.min(parseInt(req.body.count, 10) || 1000, 5000);
     const startTime = Date.now();
 
-    console.log(`[Scale Test] 🚀 Generating ${count} customers for performance stress testing...`);
-
     const firstNames = ['James', 'Mary', 'John', 'Patricia', 'Robert', 'Jennifer', 'Michael', 'Linda', 'William', 'Elizabeth', 'David', 'Barbara', 'Richard', 'Susan', 'Joseph', 'Jessica', 'Thomas', 'Sarah', 'Charles', 'Karen', 'Christopher', 'Nancy', 'Daniel', 'Lisa', 'Matthew', 'Betty', 'Anthony', 'Margaret', 'Mark', 'Sandra'];
     const lastNames = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis', 'Rodriguez', 'Martinez', 'Hernandez', 'Lopez', 'Gonzalez', 'Wilson', 'Anderson', 'Thomas', 'Taylor', 'Moore', 'Jackson', 'Martin', 'Lee', 'Perez', 'Thompson', 'White', 'Harris', 'Sanchez', 'Clark', 'Ramirez', 'Lewis', 'Robinson'];
 
-    await dbRun('BEGIN TRANSACTION;');
+    await dbRun('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      for (let i = 1; i <= count; i++) {
+        const fName = firstNames[Math.floor(Math.random() * firstNames.length)];
+        const lName = lastNames[Math.floor(Math.random() * lastNames.length)];
+        const email = `customer_${Date.now()}_${crypto.randomUUID()}@scaletest.com`;
+        const phone = `+1 (555) ${String(100 + (i % 900))}-${String(1000 + (i % 9000))}`;
 
-    for (let i = 1; i <= count; i++) {
-      const fName = firstNames[Math.floor(Math.random() * firstNames.length)];
-      const lName = lastNames[Math.floor(Math.random() * lastNames.length)];
-      const email = `customer_${Date.now()}_${i}@scaletest.com`;
-      const phone = `+1 (555) ${String(100 + (i % 900))}-${String(1000 + (i % 9000))}`;
+        const totalOrders = Math.floor(Math.random() * 28);
+        const totalSpent = Math.round(totalOrders * (35 + Math.random() * 80) * 100) / 100;
+        const { cycleNumber, cycleOrders } = calculateCycle(totalOrders);
 
-      // Distribute purchases across all cycle stages: 0 to 36 lifetime purchases
-      // This creates realistic variety: in-progress, Tier 3 unlocked, Tier 6 unlocked, Tier 9 / reset ready, and multi-cycle customers!
-      const totalOrders = Math.floor(Math.random() * 28);
-      const totalSpent = Math.round(totalOrders * (35 + Math.random() * 80) * 100) / 100;
+        const tier3Claimed = cycleOrders >= 3 ? (Math.random() > 0.3 ? 1 : 0) : 0;
+        const tier6Claimed = cycleOrders >= 6 ? (Math.random() > 0.4 ? 1 : 0) : 0;
+        const tier9Claimed = cycleOrders >= 9 ? (Math.random() > 0.5 ? 1 : 0) : 0;
 
-      const { cycleNumber, cycleOrders } = calculateCycle(totalOrders);
-
-      const tier3Claimed = cycleOrders >= 3 ? (Math.random() > 0.3 ? 1 : 0) : 0;
-      const tier6Claimed = cycleOrders >= 6 ? (Math.random() > 0.4 ? 1 : 0) : 0;
-      const tier9Claimed = cycleOrders >= 9 ? (Math.random() > 0.5 ? 1 : 0) : 0;
-
-      await dbRun(`
-        INSERT INTO customers (
-          shopify_customer_id, first_name, last_name, email, phone,
-          total_orders, total_spent, current_cycle_orders, current_cycle_number,
-          tier_3_claimed, tier_6_claimed, tier_9_claimed, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-      `, [
-        `gid://shopify/Customer/scale_${Date.now()}_${i}`,
-        fName,
-        lName,
-        email,
-        phone,
-        totalOrders,
-        totalSpent,
-        cycleOrders,
-        cycleNumber,
-        tier3Claimed,
-        tier6Claimed,
-        tier9Claimed,
-        `Scale test record #${i}`
-      ]);
+        await dbRun(`
+          INSERT INTO customers (
+            shopify_customer_id, first_name, last_name, email, phone,
+            total_orders, total_spent, current_cycle_orders, current_cycle_number,
+            tier_3_claimed, tier_6_claimed, tier_9_claimed, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        `, [
+          `gid://shopify/Customer/scale_${Date.now()}_${i}`,
+          fName,
+          lName,
+          email,
+          phone,
+          totalOrders,
+          totalSpent,
+          cycleOrders,
+          cycleNumber,
+          tier3Claimed,
+          tier6Claimed,
+          tier9Claimed,
+          `Scale test record #${i}`
+        ]);
+      }
+      await dbRun('COMMIT;');
+    } catch (txErr) {
+      await dbRun('ROLLBACK;').catch(() => {});
+      throw txErr;
     }
 
-    await dbRun('COMMIT;');
-
     const durationMs = Date.now() - startTime;
-    console.log(`[Scale Test] ✅ Successfully generated ${count} customers in ${durationMs}ms!`);
-
     res.json({
       success: true,
       message: `Generated ${count} customers in ${durationMs}ms!`,
@@ -731,15 +986,24 @@ app.post('/api/scale-test/generate', requireRole(['admin']), async (req, res) =>
       ratePerSec: Math.round((count / (durationMs / 1000)))
     });
   } catch (err) {
-    await dbRun('ROLLBACK;').catch(() => {});
     res.status(500).json({ error: err.message });
+  } finally {
+    isScaleTestRunning = false;
   }
+});
+
+// Clean JSON error handling middleware for any unexpected errors
+app.use((err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  const statusCode = err.status || err.statusCode || 400;
+  res.status(statusCode).json({ error: err.message || 'An unexpected error occurred' });
 });
 
 // Start Server and initialize SQLite DB & Daily Scheduler
 initDatabase()
   .then(async () => {
-    // Initialize background daily sync scheduler
     await initScheduler();
 
     app.listen(PORT, () => {
@@ -747,13 +1011,12 @@ initDatabase()
       console.log(`🚀 Customer Loyalty Dashboard is running!`);
       console.log(`🌐 Local URL: http://localhost:${PORT}`);
       console.log(`💾 SQLite DB: ${DB_PATH}`);
-      console.log(`   (Open this file anytime in DB Browser for SQLite)`);
-      console.log(`🕒 Auto-Sync: Daily automated Shopify sync active`);
       console.log(`====================================================`);
     });
   })
   .catch(err => {
-    console.error('Failed to start server:', err);
+    console.error('Fatal: Failed to start server:', err);
+    process.exit(1);
   });
 
 module.exports = app;

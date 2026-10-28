@@ -41,6 +41,19 @@ const state = {
   }
 };
 
+/**
+ * HTML Escaping helper to neutralize Stored XSS vectors
+ */
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // Global authenticated fetch helper that attaches active staff token
 async function fetchWithAuth(url, options = {}) {
   options.headers = options.headers || {};
@@ -357,9 +370,13 @@ function initEventListeners() {
       document.querySelectorAll('.role-card').forEach(c => c.classList.remove('active'));
       card.classList.add('active');
       const u = card.getAttribute('data-username');
-      const p = card.getAttribute('data-password');
-      document.getElementById('login-username').value = u;
-      document.getElementById('login-password').value = p;
+      const usernameInput = document.getElementById('login-username');
+      const passwordInput = document.getElementById('login-password');
+      if (usernameInput) usernameInput.value = u;
+      if (passwordInput) {
+        passwordInput.value = '';
+        passwordInput.focus();
+      }
     });
   });
 
@@ -367,6 +384,31 @@ function initEventListeners() {
   const formStaffLogin = document.getElementById('form-staff-login');
   if (formStaffLogin) {
     formStaffLogin.addEventListener('submit', handleStaffLoginSubmit);
+  }
+
+  // Staff Sign Out Button
+  const btnSignoutStaff = document.getElementById('btn-signout-staff');
+  if (btnSignoutStaff) {
+    btnSignoutStaff.addEventListener('click', handleSignOutStaff);
+  }
+
+  // Global Escape key listener to close active modals
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      document.querySelectorAll('.modal-backdrop').forEach(modal => {
+        if (modal.style.display === 'flex') {
+          closeModal(modal);
+        }
+      });
+    }
+  });
+
+  // Event delegation for table and card grid action buttons
+  if (elements.customersTableBody) {
+    elements.customersTableBody.addEventListener('click', handleActionClick);
+  }
+  if (elements.gridViewWrapper) {
+    elements.gridViewWrapper.addEventListener('click', handleActionClick);
   }
 
   // Customer Detail Tabs
@@ -405,6 +447,37 @@ function initEventListeners() {
   initImportHandlers();
 }
 
+function handleActionClick(e) {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const action = btn.getAttribute('data-action');
+  const customerId = parseInt(btn.getAttribute('data-customer-id'), 10);
+  const customerName = btn.getAttribute('data-customer-name') || 'Customer';
+  const tier = btn.getAttribute('data-tier');
+  const rewardTitle = btn.getAttribute('data-reward-title');
+
+  if (action === 'claim') {
+    openClaimModal(customerId, tier, rewardTitle, customerName);
+  } else if (action === 'add-purchase') {
+    quickAddPurchasePrompt(customerId, customerName);
+  } else if (action === 'details') {
+    openCustomerDetail(customerId);
+  }
+}
+
+async function handleSignOutStaff() {
+  try {
+    await fetchWithAuth('/api/auth/logout', { method: 'POST' });
+  } catch (_) {}
+  state.authToken = '';
+  state.currentUser = null;
+  localStorage.removeItem('loyalty_staff_token');
+  closeModal(elements.modalStaffAuth);
+  showToast('Logged out of staff session', 'info');
+  await loadAuthUser();
+  await loadDashboardData();
+}
+
 function setupModalCloser(modalId, ...closeBtnIds) {
   const modal = document.getElementById(modalId);
   closeBtnIds.forEach(btnId => {
@@ -426,6 +499,9 @@ function openModal(modal) {
 function closeModal(modal) {
   modal.style.display = 'none';
   document.body.style.overflow = '';
+  if (modal === elements.modalCustomerDetail || (modal && modal.id === 'modal-customer-detail')) {
+    state.activeCustomer = null;
+  }
 }
 
 function switchView(view) {
@@ -636,7 +712,11 @@ function renderTableView() {
   }
 
   const rowsHtml = state.customers.map(c => {
-    const initials = `${(c.first_name || '')[0] || ''}${(c.last_name || '')[0] || ''}`.toUpperCase() || 'C';
+    const rawFname = c.first_name || '';
+    const rawLname = c.last_name || '';
+    const fullName = `${rawFname} ${rawLname}`.trim();
+    const displayName = fullName || 'Customer';
+    const initials = `${(rawFname)[0] || ''}${(rawLname)[0] || ''}`.toUpperCase() || 'C';
     const cycleNum = c.current_cycle_number || 1;
     const ordersInCycle = c.current_cycle_orders || 0;
     const milestone = c.milestone || {};
@@ -672,8 +752,8 @@ function renderTableView() {
       }
 
       return `
-        <span class="tier-pill ${pillClass}" title="${t.name}">
-          ${icon} Tier ${t.tier} (${t.status})
+        <span class="tier-pill ${pillClass}" title="${escapeHtml(t.name)}">
+          ${icon} Tier ${t.tier} (${escapeHtml(t.status)})
         </span>
       `;
     }).join('');
@@ -685,10 +765,10 @@ function renderTableView() {
       <tr>
         <td>
           <div class="cust-cell">
-            <div class="cust-avatar">${initials}</div>
+            <div class="cust-avatar">${escapeHtml(initials)}</div>
             <div class="cust-info-main">
-              <strong>${c.first_name || ''} ${c.last_name || ''}</strong>
-              <span>${c.email || 'No email'}</span>
+              <strong>${escapeHtml(displayName)}</strong>
+              <span>${escapeHtml(c.email || 'No email')}</span>
             </div>
           </div>
         </td>
@@ -725,16 +805,16 @@ function renderTableView() {
         <td class="text-right">
           <div class="actions-cell">
             ${readyTier && state.permissions.canClaimRewards ? `
-              <button class="btn-claim-quick" onclick="openClaimModal(${c.id}, ${readyTier.tier}, '${readyTier.name.replace(/'/g, "\\'")}', '${(c.first_name || 'Customer').replace(/'/g, "\\'")}')">
+              <button class="btn-claim-quick" data-action="claim" data-customer-id="${c.id}" data-tier="${readyTier.tier}" data-reward-title="${escapeHtml(readyTier.name)}" data-customer-name="${escapeHtml(displayName)}">
                 Claim Tier ${readyTier.tier}
               </button>
             ` : ''}
             ${state.permissions.canAddPurchases ? `
-              <button class="btn-add-order-quick" onclick="quickAddPurchasePrompt(${c.id}, '${(c.first_name || 'Customer').replace(/'/g, "\\'")}')" title="Simulate Shopify Order (+1)">
+              <button class="btn-add-order-quick" data-action="add-purchase" data-customer-id="${c.id}" data-customer-name="${escapeHtml(displayName)}" title="Simulate Shopify Order (+1)">
                 +1 Order
               </button>
             ` : ''}
-            <button class="btn btn-secondary btn-sm" onclick="openCustomerDetail(${c.id})">
+            <button class="btn btn-secondary btn-sm" data-action="details" data-customer-id="${c.id}">
               Details
             </button>
           </div>
@@ -757,7 +837,11 @@ function renderGridView() {
   }
 
   const cardsHtml = state.customers.map(c => {
-    const initials = `${(c.first_name || '')[0] || ''}${(c.last_name || '')[0] || ''}`.toUpperCase() || 'C';
+    const rawFname = c.first_name || '';
+    const rawLname = c.last_name || '';
+    const fullName = `${rawFname} ${rawLname}`.trim();
+    const displayName = fullName || 'Customer';
+    const initials = `${(rawFname)[0] || ''}${(rawLname)[0] || ''}`.toUpperCase() || 'C';
     const cycleNum = c.current_cycle_number || 1;
     const ordersInCycle = c.current_cycle_orders || 0;
     const milestone = c.milestone || {};
@@ -769,10 +853,10 @@ function renderGridView() {
       <div class="customer-card-item">
         <div class="customer-card-header">
           <div class="cust-cell">
-            <div class="cust-avatar">${initials}</div>
+            <div class="cust-avatar">${escapeHtml(initials)}</div>
             <div class="cust-info-main">
-              <strong title="${(c.first_name || '')} ${(c.last_name || '')}">${c.first_name || ''} ${c.last_name || ''}</strong>
-              <span title="${c.email || ''}">${c.email || 'No email'}</span>
+              <strong title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</strong>
+              <span title="${escapeHtml(c.email || '')}">${escapeHtml(c.email || 'No email')}</span>
             </div>
           </div>
           <span class="cycle-badge">Cycle #${cycleNum}</span>
@@ -793,7 +877,7 @@ function renderGridView() {
             <div style="display: flex; justify-content: space-between; font-size: 0.78rem;">
               <span>Tier ${t.tier} (${t.requiredOrders} Orders):</span>
               <span style="font-weight: 600; color: ${t.isClaimed ? '#34d399' : t.isEligible ? '#fbbf24' : '#64748b'};">
-                ${t.status}
+                ${escapeHtml(t.status)}
               </span>
             </div>
           `).join('')}
@@ -806,11 +890,11 @@ function renderGridView() {
           </div>
           <div style="display: flex; gap: 0.4rem;">
             ${readyTier && state.permissions.canClaimRewards ? `
-              <button class="btn-claim-quick" onclick="openClaimModal(${c.id}, ${readyTier.tier}, '${readyTier.name.replace(/'/g, "\\'")}', '${(c.first_name || 'Customer').replace(/'/g, "\\'")}')">
+              <button class="btn-claim-quick" data-action="claim" data-customer-id="${c.id}" data-tier="${readyTier.tier}" data-reward-title="${escapeHtml(readyTier.name)}" data-customer-name="${escapeHtml(displayName)}">
                 Claim Perk
               </button>
             ` : ''}
-            <button class="btn btn-secondary btn-sm" onclick="openCustomerDetail(${c.id})">
+            <button class="btn btn-secondary btn-sm" data-action="details" data-customer-id="${c.id}">
               Details
             </button>
           </div>
@@ -976,7 +1060,7 @@ function renderModalHistory(orders = [], redemptions = []) {
   } else {
     ordersTbody.innerHTML = orders.map(o => `
       <tr>
-        <td><strong>${o.order_name || `#${o.id}`}</strong></td>
+        <td><strong>${escapeHtml(o.order_name || `#${o.id}`)}</strong></td>
         <td>${new Date(o.order_date).toLocaleDateString()}</td>
         <td>$${(o.total_price || 0).toFixed(2)}</td>
         <td><span class="cycle-badge">Cycle #${o.cycle_number}</span></td>
@@ -991,11 +1075,11 @@ function renderModalHistory(orders = [], redemptions = []) {
   } else {
     redempTbody.innerHTML = redemptions.map(r => `
       <tr>
-        <td><strong>${r.reward_name}</strong></td>
+        <td><strong>${escapeHtml(r.reward_name)}</strong></td>
         <td>Tier ${r.tier}</td>
         <td>Cycle #${r.cycle_number}</td>
         <td>${new Date(r.redeemed_at).toLocaleDateString()}</td>
-        <td>${r.redeemed_by || 'Admin'} ${r.notes ? `• ${r.notes}` : ''}</td>
+        <td>${escapeHtml(r.redeemed_by || 'Admin')} ${r.notes ? `• ${escapeHtml(r.notes)}` : ''}</td>
       </tr>
     `).join('');
   }
@@ -1041,7 +1125,8 @@ async function handleClaimRewardSubmit(e) {
 
     // Refresh data
     await loadDashboardData();
-    if (state.activeCustomer && state.activeCustomer.customer.id == customerId) {
+    const isModalOpen = elements.modalCustomerDetail && elements.modalCustomerDetail.style.display === 'flex';
+    if (isModalOpen && state.activeCustomer && state.activeCustomer.customer.id == customerId) {
       openCustomerDetail(customerId);
     }
   } catch (err) {
@@ -1066,7 +1151,8 @@ window.unclaimRewardConfirm = async function(customerId, tier) {
 
     showToast(data.message, 'info');
     await loadDashboardData();
-    if (state.activeCustomer && state.activeCustomer.customer.id == customerId) {
+    const isModalOpen = elements.modalCustomerDetail && elements.modalCustomerDetail.style.display === 'flex';
+    if (isModalOpen && state.activeCustomer && state.activeCustomer.customer.id == customerId) {
       openCustomerDetail(customerId);
     }
   } catch (err) {
@@ -1101,6 +1187,10 @@ window.quickAddPurchasePrompt = async function(customerId, customerName) {
     }
 
     await loadDashboardData();
+    const isModalOpen = elements.modalCustomerDetail && elements.modalCustomerDetail.style.display === 'flex';
+    if (isModalOpen && state.activeCustomer && state.activeCustomer.customer.id == customerId) {
+      openCustomerDetail(customerId);
+    }
   } catch (err) {
     showToast(err.message, 'error');
   }

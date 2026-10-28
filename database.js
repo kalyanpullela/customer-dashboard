@@ -1,8 +1,38 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const sqlite3 = require('sqlite3').verbose();
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'customer_loyalty.db');
+
+/**
+ * Salted PBKDF2 Password Hashing (100,000 iterations, sha512)
+ */
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+  return `pbkdf2$100000$${salt}$${hash}`;
+}
+
+/**
+ * Verify password against stored hash (supports PBKDF2 with SHA-256 fallback)
+ */
+function verifyPassword(password, storedHash) {
+  if (!password || !storedHash) return false;
+  if (storedHash.startsWith('pbkdf2$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return false;
+    const [, iterations, salt, hash] = parts;
+    const verify = crypto.pbkdf2Sync(password, salt, parseInt(iterations, 10), 64, 'sha512').toString('hex');
+    try {
+      return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(verify, 'hex'));
+    } catch (_) {
+      return false;
+    }
+  }
+  // Legacy SHA-256 comparison
+  const sha = crypto.createHash('sha256').update(password).digest('hex');
+  return sha === storedHash;
+}
 
 // Ensure database directory exists (vital for cloud volume mounts like /data)
 const dbDir = path.dirname(DB_PATH);
@@ -129,31 +159,51 @@ async function initDatabase() {
     );
   `);
 
-  // Staff Sessions table
+  // Staff Sessions table with expires_at
   await dbRun(`
     CREATE TABLE IF NOT EXISTS staff_sessions (
       token TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL,
       username TEXT NOT NULL,
       role TEXT NOT NULL,
+      expires_at TEXT,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY(user_id) REFERENCES staff_users(id) ON DELETE CASCADE
     );
   `);
 
-  // Seed default RBAC staff accounts if empty
+  // Ensure expires_at column exists if table was previously created
+  try {
+    await dbRun(`ALTER TABLE staff_sessions ADD COLUMN expires_at TEXT;`);
+  } catch (_) {
+    // Column already exists
+  }
+
+  // Seed or upgrade default RBAC staff accounts with salted PBKDF2 hashes
   const userCount = await dbGet('SELECT COUNT(*) as count FROM staff_users;');
   if (userCount.count === 0) {
-    const crypto = require('crypto');
-    const hash = (pwd) => crypto.createHash('sha256').update(pwd).digest('hex');
-
     await dbRun(`
       INSERT INTO staff_users (username, name, role, password_hash) VALUES
       ('admin', 'Store Administrator', 'admin', ?),
       ('staff', 'Fulfillment Team', 'staff', ?),
       ('support', 'Support Specialist', 'viewer', ?);
-    `, [hash('admin123'), hash('staff123'), hash('view123')]);
-    console.log('Seeded default RBAC staff accounts (admin, staff, support).');
+    `, [hashPassword('admin123'), hashPassword('staff123'), hashPassword('view123')]);
+    console.log('Seeded default RBAC staff accounts with PBKDF2 hashes.');
+  } else {
+    // Upgrade existing unsalted SHA-256 hashes to PBKDF2 if needed
+    const existingUsers = await dbAll('SELECT id, username, password_hash FROM staff_users;');
+    for (const u of existingUsers) {
+      if (!u.password_hash.startsWith('pbkdf2$')) {
+        let defaultPass = null;
+        if (u.username === 'admin') defaultPass = 'admin123';
+        else if (u.username === 'staff') defaultPass = 'staff123';
+        else if (u.username === 'support') defaultPass = 'view123';
+
+        if (defaultPass) {
+          await dbRun('UPDATE staff_users SET password_hash = ? WHERE id = ?;', [hashPassword(defaultPass), u.id]);
+        }
+      }
+    }
   }
 
   // Settings table
@@ -394,5 +444,7 @@ module.exports = {
   dbAll,
   dbGet,
   initDatabase,
-  DB_PATH
+  DB_PATH,
+  hashPassword,
+  verifyPassword
 };

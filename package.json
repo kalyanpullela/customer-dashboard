@@ -7,6 +7,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "test": "node test.js",
+    "test:audit": "node verify_audit_fixes.js",
     "scale-test": "node scale_test.js"
   },
   "repository": {

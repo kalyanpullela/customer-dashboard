@@ -94,9 +94,9 @@ async function claimReward(customerId, tier, notes = '', redeemedBy = 'Admin') {
       throw new Error('Customer not found');
     }
 
-    const tierNum = parseInt(tier, 10);
-    if (![3, 6, 9].includes(tierNum)) {
-      throw new Error('Invalid tier. Must be 3, 6, or 9.');
+    const tierNum = Number(tier);
+    if (!Number.isInteger(tierNum) || ![3, 6, 9].includes(tierNum)) {
+      throw new Error('Invalid tier. Must be an integer 3, 6, or 9.');
     }
 
     const { cycleOrders, cycleNumber } = calculateCycle(customer.total_orders);
@@ -141,21 +141,26 @@ async function claimReward(customerId, tier, notes = '', redeemedBy = 'Admin') {
  * Unclaim a reward (in case of misclick or audit rollback)
  */
 async function unclaimReward(customerId, tier) {
-  const tierNum = parseInt(tier, 10);
-  if (![3, 6, 9].includes(tierNum)) {
-    throw new Error('Invalid tier. Must be 3, 6, or 9.');
+  const tierNum = Number(tier);
+  if (!Number.isInteger(tierNum) || ![3, 6, 9].includes(tierNum)) {
+    throw new Error('Invalid tier. Must be an integer 3, 6, or 9.');
   }
 
   const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
   if (!customer) throw new Error('Customer not found');
 
   const tierCol = `tier_${tierNum}_claimed`;
+  if (!customer[tierCol]) {
+    throw new Error(`Tier ${tierNum} reward is not currently claimed.`);
+  }
+
   await dbRun(`UPDATE customers SET ${tierCol} = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
 
-  // Update or remove redemption log
+  // Update redemption log status to 'Revoked' rather than deleting, preserving audit trail
   await dbRun(`
-    DELETE FROM reward_redemptions 
-    WHERE customer_id = ? AND tier = ? AND cycle_number = ?
+    UPDATE reward_redemptions 
+    SET status = 'Revoked', notes = COALESCE(notes || ' | ', '') || 'Revoked by staff at ' || CURRENT_TIMESTAMP
+    WHERE customer_id = ? AND tier = ? AND cycle_number = ? AND status = 'Claimed';
   `, [customerId, tierNum, customer.current_cycle_number]);
 
   return { success: true, message: `Tier ${tierNum} reward marked as unclaimed.` };
@@ -194,8 +199,13 @@ async function addOrder(customerId, orderData = {}) {
     const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
     if (!customer) throw new Error('Customer not found');
 
+    const rawPrice = orderData.total_price;
+    const orderPrice = rawPrice !== undefined && rawPrice !== null ? parseFloat(rawPrice) : 50.0;
+    if (isNaN(orderPrice) || orderPrice < 0) {
+      throw new Error('Order price cannot be negative or invalid.');
+    }
+
     const newTotalOrders = (customer.total_orders || 0) + 1;
-    const orderPrice = parseFloat(orderData.total_price || 0.0) || 50.0;
     const newTotalSpent = (customer.total_spent || 0.0) + orderPrice;
 
     // Calculate new cycle & order count
@@ -214,29 +224,37 @@ async function addOrder(customerId, orderData = {}) {
       tier9 = 0;
     }
 
-    await dbRun(`
-      UPDATE customers 
-      SET total_orders = ?,
-          total_spent = ?,
-          current_cycle_orders = ?,
-          current_cycle_number = ?,
-          tier_3_claimed = ?,
-          tier_6_claimed = ?,
-          tier_9_claimed = ?,
-          last_order_date = CURRENT_TIMESTAMP,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?;
-    `, [newTotalOrders, newTotalSpent, cycleOrders, cycleNumber, tier3, tier6, tier9, customerId]);
-
-    // Insert into orders table
     const orderName = orderData.order_name || `#${1000 + customerId * 10 + newTotalOrders}`;
     const shopifyOrderId = orderData.shopify_order_id || `manual_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
 
-    await dbRun(`
-      INSERT INTO orders (
-        customer_id, shopify_order_id, order_name, order_date, total_price, cycle_number, cycle_order_number
-      ) VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?);
-    `, [customerId, shopifyOrderId, orderName, orderPrice, cycleNumber, cycleOrders]);
+    // Wrap both in atomic transaction; insert order FIRST to prevent orphaned customer increments on duplicate order IDs
+    await dbRun('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      await dbRun(`
+        INSERT INTO orders (
+          customer_id, shopify_order_id, order_name, order_date, total_price, cycle_number, cycle_order_number
+        ) VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?);
+      `, [customerId, shopifyOrderId, orderName, orderPrice, cycleNumber, cycleOrders]);
+
+      await dbRun(`
+        UPDATE customers 
+        SET total_orders = ?,
+            total_spent = ?,
+            current_cycle_orders = ?,
+            current_cycle_number = ?,
+            tier_3_claimed = ?,
+            tier_6_claimed = ?,
+            tier_9_claimed = ?,
+            last_order_date = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?;
+      `, [newTotalOrders, newTotalSpent, cycleOrders, cycleNumber, tier3, tier6, tier9, customerId]);
+
+      await dbRun('COMMIT;');
+    } catch (txErr) {
+      await dbRun('ROLLBACK;').catch(() => {});
+      throw txErr;
+    }
 
     return {
       success: true,

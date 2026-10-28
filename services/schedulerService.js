@@ -3,7 +3,7 @@ const { dbRun, dbGet } = require('../database');
 const { syncFromShopify } = require('./importExportService');
 
 let scheduledTask = null;
-let currentCronExpression = '0 0 * * *'; // Default: Midnight every day (once a day)
+let currentCronExpression = '0 0 * * *'; // Default: Midnight every day
 
 /**
  * Executes the daily sync routine
@@ -23,7 +23,7 @@ async function runDailySync(isManualTrigger = false) {
     if (!storeUrl || !token) {
       const msg = `Daily sync skipped: Shopify Store URL or API Token not configured.`;
       console.log(`[Scheduler] ⚠️ ${msg}`);
-      await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_sync_status', ?);", [`Idle: Credentials not configured yet (${nowIso})`]);
+      await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_sync_status', ?);", [`Not Configured: Requires Shopify URL & Token (${nowIso})`]);
       await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('last_sync_time', ?);", [nowIso]);
       return { success: false, message: msg };
     }
@@ -48,37 +48,54 @@ async function runDailySync(isManualTrigger = false) {
 }
 
 /**
- * Initialize the daily scheduler
+ * Initialize the daily scheduler with startup crash protection
  */
 async function initScheduler() {
-  const enabledSetting = await dbGet("SELECT value FROM settings WHERE key = 'auto_sync_enabled';");
-  const cronSetting = await dbGet("SELECT value FROM settings WHERE key = 'auto_sync_cron';");
+  try {
+    const enabledSetting = await dbGet("SELECT value FROM settings WHERE key = 'auto_sync_enabled';");
+    const cronSetting = await dbGet("SELECT value FROM settings WHERE key = 'auto_sync_cron';");
 
-  const isEnabled = enabledSetting ? enabledSetting.value === 'true' : true;
-  currentCronExpression = cronSetting ? cronSetting.value : '0 0 * * *';
+    const isEnabled = enabledSetting ? enabledSetting.value === 'true' : true;
+    currentCronExpression = (cronSetting && cronSetting.value) ? cronSetting.value.trim() : '0 0 * * *';
 
-  if (scheduledTask) {
-    scheduledTask.stop();
-    scheduledTask = null;
-  }
+    if (scheduledTask) {
+      scheduledTask.stop();
+      scheduledTask = null;
+    }
 
-  if (isEnabled) {
-    console.log(`[Scheduler] 🕒 Initializing automated daily sync with cron: "${currentCronExpression}" (Once a day)`);
+    if (!isEnabled) {
+      console.log('[Scheduler] ⏸️ Automated daily sync is currently paused in settings.');
+      return;
+    }
+
+    // Validate cron expression before attempting to schedule to prevent crashing server on boot
+    if (!cron.validate(currentCronExpression)) {
+      console.warn(`[Scheduler] ⚠️ Invalid cron expression found in database: "${currentCronExpression}". Disabling scheduler until corrected.`);
+      await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_sync_status', ?);", ['Disabled: Invalid cron format in settings']);
+      return;
+    }
+
+    console.log(`[Scheduler] 🕒 Initializing automated sync with cron: "${currentCronExpression}"`);
     scheduledTask = cron.schedule(currentCronExpression, () => {
       runDailySync(false);
     });
-  } else {
-    console.log('[Scheduler] ⏸️ Automated daily sync is currently paused in settings.');
+  } catch (err) {
+    console.error('[Scheduler] ❌ Unexpected scheduler startup error:', err.message);
   }
 }
 
 /**
- * Update scheduler settings dynamically
+ * Update scheduler settings dynamically with strict validation
  */
 async function updateSchedule(cronExpression = '0 0 * * *', isEnabled = true) {
-  currentCronExpression = cronExpression;
+  const cleanExpr = String(cronExpression).trim();
+  if (isEnabled && !cron.validate(cleanExpr)) {
+    throw new Error(`Invalid cron expression "${cronExpression}". Expected 5-part cron syntax (e.g., "0 0 * * *").`);
+  }
+
+  currentCronExpression = cleanExpr;
   await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_sync_enabled', ?);", [isEnabled ? 'true' : 'false']);
-  await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_sync_cron', ?);", [cronExpression]);
+  await dbRun("INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_sync_cron', ?);", [cleanExpr]);
   await initScheduler();
 }
 
@@ -90,13 +107,22 @@ async function getSchedulerStatus() {
   const cronSetting = await dbGet("SELECT value FROM settings WHERE key = 'auto_sync_cron';");
   const statusSetting = await dbGet("SELECT value FROM settings WHERE key = 'auto_sync_status';");
   const lastSyncSetting = await dbGet("SELECT value FROM settings WHERE key = 'last_sync_time';");
+  const storeUrlSetting = await dbGet("SELECT value FROM settings WHERE key = 'shopify_store_url';");
+  const tokenSetting = await dbGet("SELECT value FROM settings WHERE key = 'shopify_access_token';");
+
+  const hasCredentials = Boolean(storeUrlSetting && storeUrlSetting.value && tokenSetting && tokenSetting.value);
+  let statusText = statusSetting ? statusSetting.value : 'Scheduled: Daily';
+  if (!hasCredentials) {
+    statusText = 'Not Configured (Requires Shopify URL & Token)';
+  }
 
   return {
     isEnabled: enabledSetting ? enabledSetting.value === 'true' : true,
     cronExpression: cronSetting ? cronSetting.value : currentCronExpression,
-    statusText: statusSetting ? statusSetting.value : 'Scheduled: Daily',
+    statusText,
     lastSyncTime: lastSyncSetting ? lastSyncSetting.value : null,
-    isRunning: scheduledTask !== null
+    isRunning: scheduledTask !== null,
+    hasCredentials
   };
 }
 
