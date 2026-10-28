@@ -3,7 +3,7 @@ const csv = require('csv-parser');
 const { Readable } = require('stream');
 const crypto = require('crypto');
 const dns = require('dns').promises;
-const { dbRun, dbGet, dbAll } = require('../database');
+const { dbRun, dbGet, dbAll, withTransaction } = require('../database');
 const { calculateCycle } = require('./milestoneService');
 
 /**
@@ -203,13 +203,11 @@ async function importCustomerRows(rows) {
     );
   }
 
-  let createdCount = 0;
-  let updatedCount = 0;
-  let skippedCount = 0;
+  return withTransaction(async () => {
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
 
-  // Wrap all row updates in an immediate transaction so partial failures roll back completely
-  await dbRun('BEGIN IMMEDIATE TRANSACTION;');
-  try {
     for (const raw of rows) {
       const data = normalizeRow(raw);
       
@@ -298,17 +296,12 @@ async function importCustomerRows(rows) {
       }
     }
 
-    if (createdCount === 0 && updatedCount === 0) {
-      throw new Error('No valid customer records could be identified in the uploaded file. Please verify that your sheet contains customer information with Email or Name and Order counts.');
-    }
+      if (createdCount === 0 && updatedCount === 0) {
+        throw new Error('No valid customer records could be identified in the uploaded file. Please verify that your sheet contains customer information with Email or Name and Order counts.');
+      }
 
-    await dbRun('COMMIT;');
-  } catch (err) {
-    await dbRun('ROLLBACK;').catch(() => {});
-    throw err;
-  }
-
-  return { createdCount, updatedCount, skippedCount, totalProcessed: rows.length };
+      return { createdCount, updatedCount, skippedCount, totalProcessed: rows.length };
+    });
 }
 
 /**

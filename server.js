@@ -10,6 +10,7 @@ const {
   dbAll,
   dbGet,
   dbRun,
+  withTransaction,
   DB_PATH,
   hashPassword,
   verifyPassword
@@ -52,27 +53,64 @@ const upload = multer({
 // SECURITY & MIDDLEWARE
 // -----------------------------------------------------------------------------
 
-// Restrict CORS to authorized origins (same-origin, localhost, or ALLOWED_ORIGINS)
-const allowedOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
-  : null;
+// Strict Origin validation against scheme + host + port (exact match, no substring bypasses)
+function isOriginAllowed(origin) {
+  if (!origin) return false;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch (_) {
+    return false;
+  }
+
+  // Only allow http: and https: protocols
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  // 1. Exact local development origins: hostname MUST strictly equal 'localhost' or '127.0.0.1'
+  if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+    return true;
+  }
+
+  // 2. Explicitly configured ALLOWED_ORIGINS (exact scheme + host + port match)
+  const allowedOrigins = process.env.ALLOWED_ORIGINS
+    ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim().toLowerCase())
+    : [];
+
+  const normalizedOrigin = parsed.origin.toLowerCase();
+  if (allowedOrigins.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  // 3. Optional APP_URL match
+  if (process.env.APP_URL) {
+    try {
+      const appOrigin = new URL(process.env.APP_URL).origin.toLowerCase();
+      if (normalizedOrigin === appOrigin) return true;
+    } catch (_) {}
+  }
+
+  return false;
+}
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (!origin) {
-    return next(); // Same-origin or non-browser client
+    // Non-browser or same-origin request without Origin header
+    return next();
   }
 
-  const host = req.headers.host || '';
-  const isLocal = origin.includes('localhost') || origin.includes('127.0.0.1');
-  const isSameHost = host && origin.includes(host);
-  const isAllowed = isSameHost || isLocal || (allowedOrigins && allowedOrigins.includes(origin));
-
-  if (isAllowed) {
+  if (isOriginAllowed(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-staff-token');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
+  } else {
+    // Cross-origin request from untrusted origin: reject preflight and omit CORS headers
+    if (req.method === 'OPTIONS') {
+      return res.status(403).json({ error: 'CORS origin not allowed' });
+    }
   }
 
   if (req.method === 'OPTIONS') {
@@ -484,6 +522,13 @@ app.post('/api/auth/login', checkLoginRateLimit, async (req, res) => {
     }
 
     clearLoginFailure(ip, cleanUsername);
+
+    // Lazy on-login upgrade: If user account has legacy hash, upgrade to PBKDF2 with user's validated password
+    if (!user.password_hash.startsWith('pbkdf2$')) {
+      const upgradedHash = hashPassword(cleanPassword);
+      await dbRun('UPDATE staff_users SET password_hash = ? WHERE id = ?;', [upgradedHash, user.id]);
+      console.log(`[Security] Transparently upgraded legacy password hash to PBKDF2 for '${user.username}'`);
+    }
 
     const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -933,8 +978,7 @@ app.post('/api/scale-test/generate', requireRole(['admin']), async (req, res) =>
     const firstNames = ['James', 'Mary', 'John', 'Patricia', 'Robert', 'Jennifer', 'Michael', 'Linda', 'William', 'Elizabeth', 'David', 'Barbara', 'Richard', 'Susan', 'Joseph', 'Jessica', 'Thomas', 'Sarah', 'Charles', 'Karen', 'Christopher', 'Nancy', 'Daniel', 'Lisa', 'Matthew', 'Betty', 'Anthony', 'Margaret', 'Mark', 'Sandra'];
     const lastNames = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis', 'Rodriguez', 'Martinez', 'Hernandez', 'Lopez', 'Gonzalez', 'Wilson', 'Anderson', 'Thomas', 'Taylor', 'Moore', 'Jackson', 'Martin', 'Lee', 'Perez', 'Thompson', 'White', 'Harris', 'Sanchez', 'Clark', 'Ramirez', 'Lewis', 'Robinson'];
 
-    await dbRun('BEGIN IMMEDIATE TRANSACTION;');
-    try {
+    await withTransaction(async () => {
       for (let i = 1; i <= count; i++) {
         const fName = firstNames[Math.floor(Math.random() * firstNames.length)];
         const lName = lastNames[Math.floor(Math.random() * lastNames.length)];
@@ -971,11 +1015,7 @@ app.post('/api/scale-test/generate', requireRole(['admin']), async (req, res) =>
           `Scale test record #${i}`
         ]);
       }
-      await dbRun('COMMIT;');
-    } catch (txErr) {
-      await dbRun('ROLLBACK;').catch(() => {});
-      throw txErr;
-    }
+    });
 
     const durationMs = Date.now() - startTime;
     res.json({

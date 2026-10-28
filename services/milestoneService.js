@@ -1,4 +1,4 @@
-const { dbRun, dbGet, dbAll } = require('../database');
+const { dbRun, dbGet, dbAll, withTransaction } = require('../database');
 
 /**
  * Calculates cycle details from total lifetime orders:
@@ -89,51 +89,53 @@ function getMilestoneStatus(customer, settingsMap = {}) {
  */
 async function claimReward(customerId, tier, notes = '', redeemedBy = 'Admin') {
   return withCustomerLock(customerId, async () => {
-    const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
-    if (!customer) {
-      throw new Error('Customer not found');
-    }
+    return withTransaction(async () => {
+      const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
+      if (!customer) {
+        throw new Error('Customer not found');
+      }
 
-    const tierNum = Number(tier);
-    if (!Number.isInteger(tierNum) || ![3, 6, 9].includes(tierNum)) {
-      throw new Error('Invalid tier. Must be an integer 3, 6, or 9.');
-    }
+      const tierNum = Number(tier);
+      if (!Number.isInteger(tierNum) || ![3, 6, 9].includes(tierNum)) {
+        throw new Error('Invalid tier. Must be an integer 3, 6, or 9.');
+      }
 
-    const { cycleOrders, cycleNumber } = calculateCycle(customer.total_orders);
+      const { cycleOrders, cycleNumber } = calculateCycle(customer.total_orders);
 
-    if (cycleOrders < tierNum) {
-      throw new Error(`Customer has only ${cycleOrders} purchases in current cycle. Needs ${tierNum} to unlock this reward.`);
-    }
+      if (cycleOrders < tierNum) {
+        throw new Error(`Customer has only ${cycleOrders} purchases in current cycle. Needs ${tierNum} to unlock this reward.`);
+      }
 
-    const tierCol = `tier_${tierNum}_claimed`;
-    const isAlreadyClaimed = customer[tierCol] === 1;
+      const tierCol = `tier_${tierNum}_claimed`;
+      const isAlreadyClaimed = customer[tierCol] === 1;
 
-    if (isAlreadyClaimed) {
-      throw new Error(`Reward for Tier ${tierNum} has already been claimed for this cycle.`);
-    }
+      if (isAlreadyClaimed) {
+        throw new Error(`Reward for Tier ${tierNum} has already been claimed for this cycle.`);
+      }
 
-    // Get reward name from settings
-    const settingKey = `tier_${tierNum}_reward`;
-    const settingRow = await dbGet('SELECT value FROM settings WHERE key = ?;', [settingKey]);
-    const rewardName = settingRow ? settingRow.value : `Tier ${tierNum} Reward`;
+      // Get reward name from settings
+      const settingKey = `tier_${tierNum}_reward`;
+      const settingRow = await dbGet('SELECT value FROM settings WHERE key = ?;', [settingKey]);
+      const rewardName = settingRow ? settingRow.value : `Tier ${tierNum} Reward`;
 
-    // Update customer record
-    await dbRun(`UPDATE customers SET ${tierCol} = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
+      // Update customer record
+      await dbRun(`UPDATE customers SET ${tierCol} = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
 
-    // Insert audit record
-    await dbRun(`
-      INSERT INTO reward_redemptions (
-        customer_id, tier, cycle_number, reward_name, status, redeemed_at, redeemed_by, notes
-      ) VALUES (?, ?, ?, ?, 'Claimed', CURRENT_TIMESTAMP, ?, ?);
-    `, [customerId, tierNum, cycleNumber, rewardName, redeemedBy, notes]);
+      // Insert audit record
+      await dbRun(`
+        INSERT INTO reward_redemptions (
+          customer_id, tier, cycle_number, reward_name, status, redeemed_at, redeemed_by, notes
+        ) VALUES (?, ?, ?, ?, 'Claimed', CURRENT_TIMESTAMP, ?, ?);
+      `, [customerId, tierNum, cycleNumber, rewardName, redeemedBy, notes]);
 
-    return {
-      success: true,
-      message: `Tier ${tierNum} reward successfully claimed for ${customer.first_name || 'Customer'}!`,
-      tier: tierNum,
-      rewardName,
-      cycleNumber
-    };
+      return {
+        success: true,
+        message: `Tier ${tierNum} reward successfully claimed for ${customer.first_name || 'Customer'}!`,
+        tier: tierNum,
+        rewardName,
+        cycleNumber
+      };
+    });
   });
 }
 
@@ -141,29 +143,31 @@ async function claimReward(customerId, tier, notes = '', redeemedBy = 'Admin') {
  * Unclaim a reward (in case of misclick or audit rollback)
  */
 async function unclaimReward(customerId, tier) {
-  const tierNum = Number(tier);
-  if (!Number.isInteger(tierNum) || ![3, 6, 9].includes(tierNum)) {
-    throw new Error('Invalid tier. Must be an integer 3, 6, or 9.');
-  }
+  return withTransaction(async () => {
+    const tierNum = Number(tier);
+    if (!Number.isInteger(tierNum) || ![3, 6, 9].includes(tierNum)) {
+      throw new Error('Invalid tier. Must be an integer 3, 6, or 9.');
+    }
 
-  const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
-  if (!customer) throw new Error('Customer not found');
+    const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
+    if (!customer) throw new Error('Customer not found');
 
-  const tierCol = `tier_${tierNum}_claimed`;
-  if (!customer[tierCol]) {
-    throw new Error(`Tier ${tierNum} reward is not currently claimed.`);
-  }
+    const tierCol = `tier_${tierNum}_claimed`;
+    if (!customer[tierCol]) {
+      throw new Error(`Tier ${tierNum} reward is not currently claimed.`);
+    }
 
-  await dbRun(`UPDATE customers SET ${tierCol} = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
+    await dbRun(`UPDATE customers SET ${tierCol} = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, [customerId]);
 
-  // Update redemption log status to 'Revoked' rather than deleting, preserving audit trail
-  await dbRun(`
-    UPDATE reward_redemptions 
-    SET status = 'Revoked', notes = COALESCE(notes || ' | ', '') || 'Revoked by staff at ' || CURRENT_TIMESTAMP
-    WHERE customer_id = ? AND tier = ? AND cycle_number = ? AND status = 'Claimed';
-  `, [customerId, tierNum, customer.current_cycle_number]);
+    // Update redemption log status to 'Revoked' rather than deleting, preserving audit trail
+    await dbRun(`
+      UPDATE reward_redemptions 
+      SET status = 'Revoked', notes = COALESCE(notes || ' | ', '') || 'Revoked by staff at ' || CURRENT_TIMESTAMP
+      WHERE customer_id = ? AND tier = ? AND cycle_number = ? AND status = 'Claimed';
+    `, [customerId, tierNum, customer.current_cycle_number]);
 
-  return { success: true, message: `Tier ${tierNum} reward marked as unclaimed.` };
+    return { success: true, message: `Tier ${tierNum} reward marked as unclaimed.` };
+  });
 }
 
 // In-memory FIFO promise queue per customer to prevent race conditions during high-concurrency writes
@@ -196,40 +200,39 @@ async function withCustomerLock(customerId, fn) {
  */
 async function addOrder(customerId, orderData = {}) {
   return withCustomerLock(customerId, async () => {
-    const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
-    if (!customer) throw new Error('Customer not found');
+    return withTransaction(async () => {
+      const customer = await dbGet('SELECT * FROM customers WHERE id = ?;', [customerId]);
+      if (!customer) throw new Error('Customer not found');
 
-    const rawPrice = orderData.total_price;
-    const orderPrice = rawPrice !== undefined && rawPrice !== null ? parseFloat(rawPrice) : 50.0;
-    if (isNaN(orderPrice) || orderPrice < 0) {
-      throw new Error('Order price cannot be negative or invalid.');
-    }
+      const rawPrice = orderData.total_price;
+      const orderPrice = rawPrice !== undefined && rawPrice !== null ? parseFloat(rawPrice) : 50.0;
+      if (isNaN(orderPrice) || orderPrice < 0) {
+        throw new Error('Order price cannot be negative or invalid.');
+      }
 
-    const newTotalOrders = (customer.total_orders || 0) + 1;
-    const newTotalSpent = (customer.total_spent || 0.0) + orderPrice;
+      const newTotalOrders = (customer.total_orders || 0) + 1;
+      const newTotalSpent = (customer.total_spent || 0.0) + orderPrice;
 
-    // Calculate new cycle & order count
-    const { cycleNumber, cycleOrders } = calculateCycle(newTotalOrders);
-    const previousCycleNumber = customer.current_cycle_number || 1;
+      // Calculate new cycle & order count
+      const { cycleNumber, cycleOrders } = calculateCycle(newTotalOrders);
+      const previousCycleNumber = customer.current_cycle_number || 1;
 
-    // If we just rolled over to a new cycle (e.g., from cycle 1 order 9 to cycle 2 order 1)
-    let tier3 = customer.tier_3_claimed;
-    let tier6 = customer.tier_6_claimed;
-    let tier9 = customer.tier_9_claimed;
+      // If we just rolled over to a new cycle (e.g., from cycle 1 order 9 to cycle 2 order 1)
+      let tier3 = customer.tier_3_claimed;
+      let tier6 = customer.tier_6_claimed;
+      let tier9 = customer.tier_9_claimed;
 
-    if (cycleNumber > previousCycleNumber) {
-      // Reset cycle rewards for the fresh cycle
-      tier3 = 0;
-      tier6 = 0;
-      tier9 = 0;
-    }
+      if (cycleNumber > previousCycleNumber) {
+        // Reset cycle rewards for the fresh cycle
+        tier3 = 0;
+        tier6 = 0;
+        tier9 = 0;
+      }
 
-    const orderName = orderData.order_name || `#${1000 + customerId * 10 + newTotalOrders}`;
-    const shopifyOrderId = orderData.shopify_order_id || `manual_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+      const orderName = orderData.order_name || `#${1000 + customerId * 10 + newTotalOrders}`;
+      const shopifyOrderId = orderData.shopify_order_id || `manual_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
 
-    // Wrap both in atomic transaction; insert order FIRST to prevent orphaned customer increments on duplicate order IDs
-    await dbRun('BEGIN IMMEDIATE TRANSACTION;');
-    try {
+      // Insert order FIRST to prevent orphaned customer increments on duplicate order IDs
       await dbRun(`
         INSERT INTO orders (
           customer_id, shopify_order_id, order_name, order_date, total_price, cycle_number, cycle_order_number
@@ -250,19 +253,14 @@ async function addOrder(customerId, orderData = {}) {
         WHERE id = ?;
       `, [newTotalOrders, newTotalSpent, cycleOrders, cycleNumber, tier3, tier6, tier9, customerId]);
 
-      await dbRun('COMMIT;');
-    } catch (txErr) {
-      await dbRun('ROLLBACK;').catch(() => {});
-      throw txErr;
-    }
-
-    return {
-      success: true,
-      totalOrders: newTotalOrders,
-      cycleNumber,
-      cycleOrders,
-      isCycleReset: cycleNumber > previousCycleNumber
-    };
+      return {
+        success: true,
+        totalOrders: newTotalOrders,
+        cycleNumber,
+        cycleOrders,
+        isCycleReset: cycleNumber > previousCycleNumber
+      };
+    });
   });
 }
 

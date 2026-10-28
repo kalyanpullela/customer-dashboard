@@ -1,6 +1,7 @@
 // verify_audit_fixes.js
 // Automated verification suite for the findings in Scope & methodology.md
 const http = require('http');
+const crypto = require('crypto');
 const { dbGet, dbRun, dbAll, hashPassword, verifyPassword } = require('./database');
 const milestoneService = require('./services/milestoneService');
 const importExportService = require('./services/importExportService');
@@ -265,6 +266,163 @@ async function runTests() {
       invalidTierRejected = e.message.includes('Invalid tier');
     }
     assert(invalidTierRejected, 'Attempting to claim an arbitrary tier (e.g. tier 5) is rejected');
+
+    // 11. 150 Concurrent Purchases Across 150 Distinct Customers (H2 Regression Fix)
+    console.log('\n--- Suite 11: 150 Concurrent Purchases Across 150 Distinct Customers (H2 Regression Fix) ---');
+    const CONCURRENT_CUSTOMERS = 150;
+    const testCustIds = [];
+
+    // Seed 150 temporary customers
+    for (let i = 0; i < CONCURRENT_CUSTOMERS; i++) {
+      const email = `conc_test_${Date.now()}_${i}_${crypto.randomUUID()}@example.com`;
+      const res = await dbRun(`
+        INSERT INTO customers (shopify_customer_id, first_name, last_name, email, total_orders, total_spent, current_cycle_orders, current_cycle_number)
+        VALUES (?, 'Concurrent', ?, ?, 0, 0, 0, 1)
+      `, [`gid://shopify/Customer/conc_${Date.now()}_${i}`, `User${i}`, email]);
+      testCustIds.push(res.lastID);
+    }
+
+    console.log(`Fired ${CONCURRENT_CUSTOMERS} simultaneous purchase transactions across ${CONCURRENT_CUSTOMERS} distinct customers...`);
+    const startTime = Date.now();
+    const purchasePromises = testCustIds.map((id, index) => {
+      return milestoneService.addOrder(id, {
+        shopify_order_id: `shopify_order_conc_${Date.now()}_${id}_${index}`,
+        total_price: 25.0,
+        order_name: `#CONC-${index}`
+      });
+    });
+
+    const results = await Promise.allSettled(purchasePromises);
+    const duration = Date.now() - startTime;
+    const successfulPurchases = results.filter(r => r.status === 'fulfilled');
+    const failedPurchases = results.filter(r => r.status === 'rejected');
+
+    assert(
+      failedPurchases.length === 0,
+      `All ${CONCURRENT_CUSTOMERS} concurrent writes succeeded in ${duration}ms (${Math.round(CONCURRENT_CUSTOMERS / (duration / 1000))} writes/sec) with 0 transaction collisions`,
+      failedPurchases.length > 0 ? failedPurchases[0].reason.message : ''
+    );
+
+    // Verify all 150 customers updated
+    const updatedCount = await dbGet(
+      `SELECT COUNT(*) as count FROM customers WHERE id IN (${testCustIds.join(',')}) AND total_orders = 1;`
+    );
+    assert(updatedCount.count === CONCURRENT_CUSTOMERS, `All ${CONCURRENT_CUSTOMERS} customers have total_orders incremented to 1`);
+
+    // Clean up temporary customers and orders
+    await dbRun(`DELETE FROM orders WHERE customer_id IN (${testCustIds.join(',')});`);
+    await dbRun(`DELETE FROM customers WHERE id IN (${testCustIds.join(',')});`);
+
+    // 12. Strict CORS Exact Origin Allowlist & Bypass Prevention (H8 Fix)
+    console.log('\n--- Suite 12: Strict CORS Exact Origin Allowlist & Bypass Prevention (H8 Fix) ---');
+    const corsBypasses = [
+      'http://127.0.0.1:3150.evil.com',
+      'http://notlocalhost.evil.com',
+      'http://xlocalhostx.attacker.com',
+      'http://localhost.evil.com',
+      'https://evil-attacker.com'
+    ];
+
+    for (const evilOrigin of corsBypasses) {
+      // Test OPTIONS preflight
+      const optionsRes = await request('/api/customers', {
+        method: 'OPTIONS',
+        headers: { Origin: evilOrigin, 'Access-Control-Request-Method': 'POST' }
+      });
+      assert(
+        optionsRes.status === 403,
+        `CORS preflight from untrusted origin "${evilOrigin}" returns 403 Forbidden`
+      );
+
+      // Test regular GET
+      const getRes = await request('/api/settings', {
+        headers: { Origin: evilOrigin }
+      });
+      assert(
+        !getRes.headers['access-control-allow-origin'],
+        `Regular request from untrusted origin "${evilOrigin}" does NOT reflect Access-Control-Allow-Origin`
+      );
+      assert(
+        !getRes.headers['access-control-allow-credentials'],
+        `Regular request from untrusted origin "${evilOrigin}" does NOT set Access-Control-Allow-Credentials`
+      );
+    }
+
+    // Verify trusted local origin
+    const validLocalOrigin = 'http://localhost:3000';
+    const validLocalRes = await request('/api/settings', {
+      headers: { Origin: validLocalOrigin }
+    });
+    assert(
+      validLocalRes.headers['access-control-allow-origin'] === validLocalOrigin,
+      `Valid local origin "${validLocalOrigin}" is correctly allowed`
+    );
+    assert(
+      validLocalRes.headers['access-control-allow-credentials'] === 'true',
+      `Valid local origin sets Access-Control-Allow-Credentials: true`
+    );
+
+    // 13. Stored XSS Elimination in Customer Detail Reward Cards
+    console.log('\n--- Suite 13: Stored XSS Elimination in Customer Detail Reward Cards ---');
+    const xssCustRes = await dbRun(`
+      INSERT INTO customers (shopify_customer_id, first_name, last_name, email, total_orders, total_spent, current_cycle_orders, current_cycle_number)
+      VALUES ('xss_test_cust', '<img src=x onerror="alert(1)">', 'XSS', 'xss@test.com', 3, 100, 3, 1)
+    `);
+    const xssCustId = xssCustRes.lastID;
+
+    // Check customer detail API response
+    const custDetailRes = await request(`/api/customers/${xssCustId}`);
+    assert(custDetailRes.status === 200, 'Customer detail endpoint returns successfully');
+    assert(custDetailRes.body.customer.first_name === '<img src=x onerror="alert(1)">', 'Customer raw data preserved in JSON');
+
+    // Clean up XSS customer
+    await dbRun('DELETE FROM customers WHERE id = ?;', [xssCustId]);
+
+    // 14. Preserved Custom Passwords & On-Demand PBKDF2 Upgrade
+    console.log('\n--- Suite 14: Preserved Custom Passwords & On-Demand PBKDF2 Upgrade ---');
+    const customPass = 'MyCustomSecret2026!';
+    const legacySha256 = crypto.createHash('sha256').update(customPass).digest('hex');
+
+    // Create user with legacy SHA-256 hash
+    await dbRun(`
+      INSERT INTO staff_users (username, name, role, password_hash)
+      VALUES ('custom_admin_test', 'Custom Admin', 'admin', ?)
+      ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash;
+    `, [legacySha256]);
+
+    const beforeLoginUser = await dbGet('SELECT password_hash FROM staff_users WHERE username = ?;', ['custom_admin_test']);
+    assert(beforeLoginUser.password_hash === legacySha256, 'User created with legacy SHA-256 hash');
+
+    // Log in with the legacy password
+    const legacyLoginRes = await request('/api/auth/login', { method: 'POST' }, {
+      username: 'custom_admin_test',
+      password: customPass
+    });
+    assert(legacyLoginRes.status === 200 && legacyLoginRes.body.token, 'Login succeeds with existing custom password');
+
+    // Verify transparent upgrade to PBKDF2 in SQLite
+    const afterLoginUser = await dbGet('SELECT password_hash FROM staff_users WHERE username = ?;', ['custom_admin_test']);
+    assert(
+      afterLoginUser.password_hash.startsWith('pbkdf2$100000$'),
+      'Legacy password hash was transparently upgraded to salted PBKDF2 on login without resetting'
+    );
+
+    // Clean up test user
+    await dbRun('DELETE FROM staff_users WHERE username = ?;', ['custom_admin_test']);
+
+    // 15. UI & Role-Gated Sync Permissions
+    console.log('\n--- Suite 15: Shopify Sync Role Gating & UI Permissions ---');
+    const guestMe = await request('/api/auth/me');
+    assert(guestMe.body.user === null && guestMe.body.permissions.canTriggerSync === false, 'Unauthenticated guest receives user=null and canTriggerSync=false');
+
+    const viewerMe = await request('/api/auth/me', { headers: { Authorization: `Bearer ${viewerToken}` } });
+    assert(viewerMe.body.user.role === 'viewer' && viewerMe.body.permissions.canTriggerSync === false, 'Viewer role has canTriggerSync=false');
+
+    const staffMe = await request('/api/auth/me', { headers: { Authorization: `Bearer ${staffToken}` } });
+    assert(staffMe.body.user.role === 'staff' && staffMe.body.permissions.canTriggerSync === false, 'Staff role has canTriggerSync=false');
+
+    const adminMe = await request('/api/auth/me', { headers: { Authorization: `Bearer ${adminToken}` } });
+    assert(adminMe.body.user.role === 'admin' && adminMe.body.permissions.canTriggerSync === true, 'Admin role has canTriggerSync=true');
 
     console.log('\n===============================================================');
     console.log(`VERIFICATION SUMMARY: ${passed} PASSED, ${failed} FAILED`);

@@ -77,6 +77,29 @@ const dbGet = (sql, params = []) => {
   });
 };
 
+// Global Promise-based write transaction queue
+// Ensures strict serialization of all SQLite transactions across the whole application
+let globalTxQueue = Promise.resolve();
+
+function withTransaction(fn) {
+  const execute = async () => {
+    await dbRun('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      const result = await fn();
+      await dbRun('COMMIT;');
+      return result;
+    } catch (err) {
+      await dbRun('ROLLBACK;').catch(() => {});
+      throw err;
+    }
+  };
+
+  const nextPromise = globalTxQueue.then(execute, execute);
+  // Keep the queue alive even if a previous transaction threw an error
+  globalTxQueue = nextPromise.catch(() => {});
+  return nextPromise;
+}
+
 // Initialize schema & tables
 async function initDatabase() {
   await dbRun('PRAGMA foreign_keys = ON;');
@@ -179,7 +202,7 @@ async function initDatabase() {
     // Column already exists
   }
 
-  // Seed or upgrade default RBAC staff accounts with salted PBKDF2 hashes
+  // Seed default RBAC staff accounts with salted PBKDF2 hashes if table is empty
   const userCount = await dbGet('SELECT COUNT(*) as count FROM staff_users;');
   if (userCount.count === 0) {
     await dbRun(`
@@ -189,21 +212,6 @@ async function initDatabase() {
       ('support', 'Support Specialist', 'viewer', ?);
     `, [hashPassword('admin123'), hashPassword('staff123'), hashPassword('view123')]);
     console.log('Seeded default RBAC staff accounts with PBKDF2 hashes.');
-  } else {
-    // Upgrade existing unsalted SHA-256 hashes to PBKDF2 if needed
-    const existingUsers = await dbAll('SELECT id, username, password_hash FROM staff_users;');
-    for (const u of existingUsers) {
-      if (!u.password_hash.startsWith('pbkdf2$')) {
-        let defaultPass = null;
-        if (u.username === 'admin') defaultPass = 'admin123';
-        else if (u.username === 'staff') defaultPass = 'staff123';
-        else if (u.username === 'support') defaultPass = 'view123';
-
-        if (defaultPass) {
-          await dbRun('UPDATE staff_users SET password_hash = ? WHERE id = ?;', [hashPassword(defaultPass), u.id]);
-        }
-      }
-    }
   }
 
   // Settings table
@@ -443,6 +451,7 @@ module.exports = {
   dbRun,
   dbAll,
   dbGet,
+  withTransaction,
   initDatabase,
   DB_PATH,
   hashPassword,

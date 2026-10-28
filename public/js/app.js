@@ -25,19 +25,14 @@ const state = {
   },
   selectedFile: null,
   authToken: localStorage.getItem('loyalty_staff_token') || '',
-  currentUser: {
-    id: 1,
-    username: 'admin',
-    name: 'Store Administrator',
-    role: 'admin'
-  },
+  currentUser: null,
   permissions: {
-    canClaimRewards: true,
-    canAddPurchases: true,
-    canCreateCustomers: true,
-    canManageSettings: true,
-    canTriggerSync: true,
-    canImportExport: true
+    canClaimRewards: false,
+    canAddPurchases: false,
+    canCreateCustomers: false,
+    canManageSettings: false,
+    canTriggerSync: false,
+    canImportExport: false
   }
 };
 
@@ -80,14 +75,25 @@ async function fetchWithAuth(url, options = {}) {
 async function loadAuthUser() {
   try {
     const res = await fetchWithAuth('/api/auth/me');
-    if (!res.ok) return;
-    const data = await res.json();
-    state.currentUser = data.user || state.currentUser;
-    state.permissions = data.permissions || state.permissions;
+    const data = res.ok ? await res.json() : null;
+    state.currentUser = (data && data.user) ? data.user : null;
+    state.permissions = (data && data.permissions) ? data.permissions : {
+      canClaimRewards: false,
+      canAddPurchases: false,
+      canCreateCustomers: false,
+      canManageSettings: false,
+      canTriggerSync: false,
+      canImportExport: false
+    };
 
     // Update UI Header Role Badge
     if (elements.userRoleIcon && elements.userRoleName && elements.userRoleTag) {
-      if (state.currentUser.role === 'admin') {
+      if (!state.currentUser) {
+        elements.userRoleIcon.textContent = '🔒';
+        elements.userRoleName.textContent = 'Guest / Sign In';
+        elements.userRoleTag.textContent = 'Login Required';
+        elements.userRoleTag.className = 'role-tag viewer';
+      } else if (state.currentUser.role === 'admin') {
         elements.userRoleIcon.textContent = '👑';
         elements.userRoleName.textContent = state.currentUser.name || 'Store Admin';
         elements.userRoleTag.textContent = 'Admin';
@@ -114,6 +120,9 @@ async function loadAuthUser() {
     }
     if (elements.btnOpenImport) {
       elements.btnOpenImport.style.display = state.permissions.canImportExport ? 'inline-flex' : 'none';
+    }
+    if (elements.btnSyncShopify) {
+      elements.btnSyncShopify.style.display = state.permissions.canTriggerSync ? 'inline-flex' : 'none';
     }
   } catch (err) {
     console.error('Error loading auth user:', err);
@@ -409,6 +418,25 @@ function initEventListeners() {
   }
   if (elements.gridViewWrapper) {
     elements.gridViewWrapper.addEventListener('click', handleActionClick);
+  }
+
+  // Event delegation for customer detail modal reward cards (claim/unclaim)
+  const modalRewardsContainer = document.getElementById('modal-rewards-cards');
+  if (modalRewardsContainer) {
+    modalRewardsContainer.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-action');
+      const customerId = parseInt(btn.getAttribute('data-customer-id'), 10);
+      const tier = parseInt(btn.getAttribute('data-tier'), 10);
+      if (action === 'modal-unclaim') {
+        unclaimRewardConfirm(customerId, tier);
+      } else if (action === 'modal-claim') {
+        const rewardTitle = btn.getAttribute('data-reward-title');
+        const customerName = btn.getAttribute('data-customer-name');
+        openClaimModal(customerId, tier, rewardTitle, customerName);
+      }
+    });
   }
 
   // Customer Detail Tabs
@@ -990,6 +1018,11 @@ function renderModalRewardCards(customer, milestone) {
   const container = document.getElementById('modal-rewards-cards');
   const tiers = milestone.tiers || [];
 
+  const rawFname = customer.first_name || '';
+  const rawLname = customer.last_name || '';
+  const fullName = `${rawFname} ${rawLname}`.trim();
+  const displayName = fullName || 'Customer';
+
   const html = tiers.map(t => {
     let borderClass = `tier-${t.tier}-border`;
     let badgeColor = t.tier === 3 ? 'var(--bronze-color)' : t.tier === 6 ? 'var(--silver-color)' : 'var(--gold-color)';
@@ -998,7 +1031,7 @@ function renderModalRewardCards(customer, milestone) {
     if (t.isClaimed) {
       if (state.permissions.canClaimRewards) {
         buttonHtml = `
-          <button class="btn btn-secondary btn-sm" style="width: 100%; border-color: #10b981; color: #34d399;" onclick="unclaimRewardConfirm(${customer.id}, ${t.tier})">
+          <button class="btn btn-secondary btn-sm" style="width: 100%; border-color: #10b981; color: #34d399;" data-action="modal-unclaim" data-customer-id="${customer.id}" data-tier="${t.tier}">
             ✅ Claimed (Click to Undo)
           </button>
         `;
@@ -1012,7 +1045,7 @@ function renderModalRewardCards(customer, milestone) {
     } else if (t.isEligible) {
       if (state.permissions.canClaimRewards) {
         buttonHtml = `
-          <button class="btn btn-success btn-sm" style="width: 100%;" onclick="openClaimModal(${customer.id}, ${t.tier}, '${t.name.replace(/'/g, "\\'")}', '${(customer.first_name || 'Customer').replace(/'/g, "\\'")}')">
+          <button class="btn btn-success btn-sm" style="width: 100%;" data-action="modal-claim" data-customer-id="${customer.id}" data-tier="${t.tier}" data-reward-title="${escapeHtml(t.name)}" data-customer-name="${escapeHtml(displayName)}">
             🎁 Claim & Fulfill Reward
           </button>
         `;
@@ -1038,7 +1071,7 @@ function renderModalRewardCards(customer, milestone) {
           <span class="reward-tier-badge" style="color: ${badgeColor};">
             Tier ${t.tier} • ${t.requiredOrders} Orders
           </span>
-          <div class="reward-card-title">${t.name}</div>
+          <div class="reward-card-title">${escapeHtml(t.name)}</div>
         </div>
         <div class="reward-claim-action">
           ${buttonHtml}
