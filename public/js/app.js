@@ -324,6 +324,22 @@ function initEventListeners() {
   elements.viewTableBtn.addEventListener('click', () => switchView('table'));
   elements.viewGridBtn.addEventListener('click', () => switchView('grid'));
 
+  // Stark Black & White Theme Toggle (Dark / Light)
+  const btnThemeToggle = document.getElementById('btn-theme-toggle');
+  if (btnThemeToggle) {
+    const savedTheme = localStorage.getItem('app-bw-theme') || 'dark';
+    if (savedTheme === 'light') {
+      document.body.classList.remove('dark-theme');
+      document.body.classList.add('light-theme');
+    }
+    btnThemeToggle.addEventListener('click', () => {
+      const isLight = document.body.classList.toggle('light-theme');
+      document.body.classList.toggle('dark-theme', !isLight);
+      localStorage.setItem('app-bw-theme', isLight ? 'light' : 'dark');
+      showToast(isLight ? '⚪ Light Mode Active' : '⚫ Dark Mode Active', 'info');
+    });
+  }
+
   // Export Dropdown & Download Handlers
   elements.btnExportDropdown.addEventListener('click', (e) => {
     e.stopPropagation();
