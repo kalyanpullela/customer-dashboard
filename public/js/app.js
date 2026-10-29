@@ -324,22 +324,6 @@ function initEventListeners() {
   elements.viewTableBtn.addEventListener('click', () => switchView('table'));
   elements.viewGridBtn.addEventListener('click', () => switchView('grid'));
 
-  // Stark Black & White Theme Toggle (Dark / Light)
-  const btnThemeToggle = document.getElementById('btn-theme-toggle');
-  if (btnThemeToggle) {
-    const savedTheme = localStorage.getItem('app-bw-theme') || 'dark';
-    if (savedTheme === 'light') {
-      document.body.classList.remove('dark-theme');
-      document.body.classList.add('light-theme');
-    }
-    btnThemeToggle.addEventListener('click', () => {
-      const isLight = document.body.classList.toggle('light-theme');
-      document.body.classList.toggle('dark-theme', !isLight);
-      localStorage.setItem('app-bw-theme', isLight ? 'light' : 'dark');
-      showToast(isLight ? '⚪ Light Mode Active' : '⚫ Dark Mode Active', 'info');
-    });
-  }
-
   // Export Dropdown & Download Handlers
   elements.btnExportDropdown.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -909,7 +893,7 @@ function renderGridView() {
         <div style="margin-bottom: 1.25rem;">
           <div class="stepper-header">
             <strong>Progress in Cycle</strong>
-            <span style="font-weight: 700; color: #a5b4fc;">${ordersInCycle} / 9</span>
+            <span style="font-weight: 700; color: #ffffff;">${ordersInCycle} / 9</span>
           </div>
           <div style="background: rgba(255,255,255,0.06); height: 8px; border-radius: 4px; overflow: hidden; margin-top: 0.4rem;">
             <div style="width: ${(ordersInCycle / 9) * 100}%; height: 100%; background: var(--brand-gradient); border-radius: 4px;"></div>
@@ -1408,7 +1392,7 @@ function setupScaleTestBtn(btnId, count) {
 
     if (resultBox) {
       resultBox.style.display = 'block';
-      resultBox.style.color = '#a5b4fc';
+      resultBox.style.color = '#ffffff';
       resultBox.textContent = `Inserting ${count} customers and orders into SQLite transaction...`;
     }
 
